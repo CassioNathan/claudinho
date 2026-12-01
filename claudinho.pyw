@@ -304,10 +304,11 @@ NAVEGADOR_LIVRE = ("mcp__claude-in-chrome__tabs_context_mcp,mcp__claude-in-chrom
 INTERVALO_VERSAO_S = 12 * 3600    # de quanto em quanto tempo ele olha se tem versão nova no GitHub
 ESPERA_REINICIAR_S = 300          # reiniciar: quanto o PowerShell espera este Claudinho fechar antes de abrir o novo
 ESPERA_REPETIR_S = 120            # chat do Claude Code esperando você: no máximo um balão por sessão nesse tempo
-# Pode/Não de um chat do Claude Code no balão: sem resposta nesse tempo, o pedido aparece normal no chat (o hook
-# espera 100 s; isso fica um pouco antes pra a resposta chegar nele)
-ESPERA_PERMISSAO_FORA_S = 95
-ESPERA_PERMISSAO_ESCRITORIO_S = 840   # com o escritório aberto: dá tempo de responder pelo card do funcionário
+# Pode/Não de um chat do Claude Code no balão: sem resposta nesse tempo, o pedido aparece normal no chat. Enquanto
+# eu seguro, o chat fica parado ("trabalhando" no app) e o pedido não aparece lá: por isso pouco tempo
+ESPERA_PERMISSAO_FORA_S = 60
+ESPERA_PERMISSAO_ESCRITORIO_S = 840   # com o escritório na frente (ou o celular olhando): dá tempo de responder pelo card
+ESPERA_PERMISSAO_FILA_S = 20   # na fila atrás de outro Pode/Não, sem aparecer: volta pro app em vez de vencer escondido
 
 
 # comandos que decidem o que toca: depois deles, o fim da conversa por voz não retoma a música que pausou
@@ -1572,6 +1573,8 @@ def iniciar_servidor(eventos):
             elif self.path.split("?")[0] == "/api/escritorio" and self.token_ok() and APP:   # a ClaudCorp
                 if "visivel=1" in self.path:   # a janela do escritório está aberta e na tela: ele vai pra dentro dela
                     APP.escritorio_visto = time.time()
+                if "foco=1" in self.path:   # e é a janela da frente: você está olhando (o Pode/Não espera mais)
+                    APP.escritorio_foco = time.time()
                 if self.headers.get("X-Celular"):   # o celular olhando: conta como escritório aberto pra esperar o Pode/Não
                     APP.celular_visto = time.time()
                 self.responder(200, json.dumps(APP.estado_escritorio(), ensure_ascii=False).encode("utf-8"))
@@ -1737,10 +1740,12 @@ def iniciar_servidor(eventos):
                     if (tipo != "application/json" or not isinstance(dados, dict) or not secrets.compare_digest(
                             self.headers.get("X-Claudinho-Aviso", ""), AVISO_TOKEN)):
                         return self.responder(403)
-                    pedido = {"evento": threading.Event(), "recados": []}
-                    eventos.put(("pegar_recados", str(dados.get("session_id") or ""), pedido))
-                    pedido["evento"].wait(2)
-                    return self.responder(200, json.dumps({"recados": pedido["recados"]}, ensure_ascii=False).encode("utf-8"))
+                    # direto daqui, sem esperar o loop do Tk: esperar atrasava toda ferramenta e, se passasse do
+                    # tempo, o recado saía da lista depois da resposta e se perdia
+                    recados = APP.tirar_recados(str(dados.get("session_id") or "")) if APP else []
+                    if recados:
+                        eventos.put(("recado_entregue",))
+                    return self.responder(200, json.dumps({"recados": recados}, ensure_ascii=False).encode("utf-8"))
                 elif self.path == "/resposta":   # um chat do Claude Code terminou: espera você responder pelo balão
                     tipo = (self.headers.get("Content-Type") or "").split(";")[0].strip().lower()
                     if (tipo != "application/json" or not isinstance(dados, dict) or not secrets.compare_digest(
@@ -1783,8 +1788,11 @@ def iniciar_servidor(eventos):
                         inicio = time.time()
                         while not pedido["evento"].wait(2):
                             passou = time.time() - inicio
-                            olhando = APP.no_escritorio or time.time() - APP.celular_visto < 10   # (no PC ou no celular)
+                            # olhando de verdade: o escritório na frente (não só aberto atrás) ou o celular
+                            olhando = time.time() - APP.escritorio_foco < 6 or time.time() - APP.celular_visto < 10
                             if passou > ESPERA_PERMISSAO_ESCRITORIO_S or (passou > ESPERA_PERMISSAO_FORA_S and not olhando):
+                                break
+                            if not pedido.get("mostrado_em") and passou > ESPERA_PERMISSAO_FILA_S and not olhando:
                                 break
                         pedido["evento"].set()
                         decisao = {True: "allow", False: "deny"}.get(pedido["ok"], "")
@@ -2295,6 +2303,7 @@ class Claudinho:
         self.escritorio = escritorio.Escritorio(sistema.DADOS / "relatorios.json")   # a ClaudCorp
         self.celular = celular.Celular(sistema.BASE / "escritorio.html", PORTA, TOKEN)   # o escritório no celular
         self.escritorio_visto, self.no_escritorio = 0.0, False   # escritório aberto: ele sai da tela e vai pra lá
+        self.escritorio_foco = 0.0   # a janela do escritório na frente (você olhando pra ela)
         self.celular_visto = 0.0   # o escritório aberto no celular (a espera do Pode/Não fica longa igual)
         self.falas_escritorio = {}   # chave → {"fala", "ate", "atividade", "atividade_ate"} (IA local, tempo livre)
         self.ia_escritorio_em, self.ia_escritorio_rodando = 0.0, False
@@ -2303,6 +2312,8 @@ class Claudinho:
         self.respostas_chat = {}   # session_id → chat do Claude Code esperando você responder pelo balão (responder.py)
         self.recados = {}          # session_id → mensagens que você mandou pelo escritório com o chat trabalhando: vão
                                    # assim que ele terminar (o gancho Stop entrega na hora, e ele segue com elas)
+        self.trava_recados = threading.Lock()   # o servidor (gancho PostToolUse) tira direto, sem esperar o loop do Tk
+        shutil.rmtree(DADOS / "recados", ignore_errors=True)   # (os sinais de uma vez anterior: os recados eram da memória)
         self.respondendo_chat = None   # o campo da conversa está mandando pra um chat do Claude Code: {pedido, entregar, projeto}
         self.permissoes_na_fila = deque()   # outros pedidos (de outro chat) chegaram enquanto um estava na tela
         self.abaixador = abaixar.Abaixador()   # som dos outros programas mais baixo enquanto ele fala
@@ -2455,6 +2466,8 @@ class Claudinho:
             self.desenhar_se_mudou()
             if self.t % 100 == 0:
                 self.chat.dormir_se_parado()
+            if self.t % 20 == 0:
+                self.sessoes.gravar_se_preciso()   # (as ferramentas seguidas gravam no máximo a cada 2 s)
         finally:
             # parado à toa (sem andar, falar, esquete…), o laço anda mais devagar: gasta menos processador
             self.root.after(150 if self.a_toa() else 70, self.tick)
@@ -2572,12 +2585,16 @@ class Claudinho:
         Com balão ou conversa aberta (que tomam o foco) ele não muda de modo, pra não sair correndo no meio."""
         if self.t % 8:
             return
+        na_tela_cheia = motores.tela_cheia()
+        if na_tela_cheia != getattr(self, "_gpu_tela_cheia", False):   # entrou/saiu: o Ollama solta a placa de vídeo
+            self._gpu_tela_cheia = na_tela_cheia                        # (antes era uma thread nova a cada passo)
+            threading.Thread(target=motores.liberar_gpu_se_jogo, daemon=True).start()
         if not self.cfg["jogo_canto"]:
             cheia = False
         elif self.modo_jogo and (self.entrada or (self.balao and self.balao.tipo != "pensando")):
             return
         else:
-            cheia = motores.tela_cheia()
+            cheia = na_tela_cheia
         if cheia == self.modo_jogo:
             self.jogo_virar = 0
             return
@@ -3882,7 +3899,7 @@ class Claudinho:
         """Um chat terminou e o gancho dele está esperando: o aviso (que vem logo) ganha o "responder"."""
         responder.desistir(self.respostas_chat.get(pedido["sid"]))   # (um mais velho do mesmo chat já não vale)
         self.respostas_chat[pedido["sid"]] = pedido
-        recados = self.recados.pop(pedido["sid"], None)
+        recados = self.tirar_recados(pedido["sid"])
         if recados:   # você deixou recado enquanto ele trabalhava: vai agora, e ele continua com isso
             responder.entregar(pedido, "\n\n".join(recados))
             self.comentar(f"Entreguei seu recado pro {pedido['projeto']}.", duracao=4, prioridade=ESTADO)
@@ -3950,8 +3967,9 @@ class Claudinho:
         self.soltar_se_no_app()
         for sid in [sid for sid, p in self.respostas_chat.items() if not responder.pendente(p)]:
             del self.respostas_chat[sid]
-        if self.balao and self.balao.tipo == "aviso" and (self.balao.hover or self.fala.ocupada):
-            # ele ainda falando (ou você lendo, com o mouse em cima): o tempo pra começar só corre depois
+        if self.balao and self.balao.tipo == "aviso" and self.balao.hover:
+            # você lendo, com o mouse em cima: o tempo pra começar recomeça (ele só falando, não: segurar o fim do
+            # chat deixa ele "trabalhando" no app, e a fala longa prendia por minutos; o teto é responder.SEM_COMECAR_S)
             esperando = self.resposta_pendente((self.balao.dados or {}).get("dados") or {})
             if esperando:
                 responder.mostrado(esperando, de_novo=True)
@@ -4141,13 +4159,15 @@ class Claudinho:
             p = next((p for p in pedidos if str(p["fora"].get("session_id") or "") == f.get("sid")), None)
             if p:
                 f["pedido"] = self.pedido_pro_escritorio(p)
+        with self.trava_recados:   # (isso roda na thread do servidor)
+            recados = {sid: list(lista) for sid, lista in self.recados.items()}
         for f in estado["funcionarios"]:   # aba Funcionários: dá pra mandar agora, ou vai pra fila?
             if f.get("sid"):
                 f["esperando_resposta"] = bool(self.resposta_pendente({"session_id": f["sid"]}))
-                f["recados"] = len(self.recados.get(f["sid"]) or [])
+                f["recados"] = len(recados.get(f["sid"]) or [])
         nomes = {f.get("sid"): f["nome"] for f in estado["funcionarios"] if f.get("sid")}
         estado["quadro"] = {   # o quadro de tarefas da sala: o que espera, o que está sendo feito e o que saiu
-            "fazer": [{"nome": nomes.get(sid, "?"), "texto": t[:120]} for sid, lista in self.recados.items() for t in lista],
+            "fazer": [{"nome": nomes.get(sid, "?"), "texto": t[:120]} for sid, lista in recados.items() for t in lista],
             "fazendo": [{"nome": f["nome"], "texto": (f.get("tarefa") or f.get("fazendo") or "")[:120], "chave": f["chave"]}
                         for f in estado["funcionarios"] if f["estado"] == "trabalhando"],
             "feito": [{"nome": r["nome"], "texto": (r["titulo"] or r["texto"])[:120], "chave": r["chave"], "quando": r["quando"]}
@@ -4252,8 +4272,20 @@ class Claudinho:
             responder.entregar(pedido, texto)
             self.comentar(f"Mandei pro {pedido['projeto']}!", duracao=3, prioridade=ESTADO)
             return "agora"
-        self.recados.setdefault(sid, []).append(texto)
+        self.guardar_recado(sid, texto)
         return "fila"
+
+    def guardar_recado(self, sid, texto):
+        with self.trava_recados:
+            self.recados.setdefault(sid, []).append(texto)
+        responder.marcar_recado(DADOS, sid, True)
+
+    def tirar_recados(self, sid):
+        """Os recados desse chat (e some o sinal). Chamado do loop do Tk e da thread do servidor."""
+        with self.trava_recados:
+            lista = self.recados.pop(sid, None) or []
+        responder.marcar_recado(DADOS, sid, False)
+        return lista
 
     def relatorio_pelo_escritorio(self, d):
         """Gaveta do escritório: ✕ de um relatório, "limpar tudo", ou a resposta pra um chat que ainda espera."""
@@ -4759,6 +4791,7 @@ class Claudinho:
             pedido["ok"] = ok
             pedido["evento"].set()
 
+        pedido.setdefault("mostrado_em", time.time())   # (saiu da fila: o servidor não devolve mais pro app por isso)
         projeto = fora.get("projeto") or "?"
         texto = self.descrever_acao(pedido["ferramenta"], dict(pedido["entrada"], onde=projeto))
         self.esperas[fora.get("session_id") or fora.get("pasta") or "?"] = time.time()   # sem o "esperando você" junto
@@ -6578,7 +6611,6 @@ class Claudinho:
     def talvez_comentar(self):
         """A vez dele de fazer algo à toa: piada ou esquete saem do mesmo timer (mesma fila, tipos diferentes)."""
         self.acompanhar_app_ativo()
-        threading.Thread(target=motores.liberar_gpu_se_jogo, daemon=True).start()
         if not self.comentar_aqui():   # ficha desse programa diz "não comenta"
             return
         if "vendedor" in self.cfg["habilidades"] and self.no_whatsapp(janelas.janela_ativa()):
@@ -7456,8 +7488,10 @@ class Claudinho:
                 self.escritorio.agente_comecou(ev[1])
             elif ev[0] == "aviso" and ev[1].get("evento") == "subagente_fim":      # e ele entregou o relatório
                 self.escritorio.agente_terminou(ev[1])
-            elif ev[0] == "aviso" and ev[1].get("evento") in ("inicio", "fechou", "pedido", "ferramenta"):
+            elif ev[0] == "aviso" and ev[1].get("evento") in ("inicio", "fechou", "pedido", "ferramenta", "ocioso"):
                 self.sessoes.registrar(ev[1])   # só acompanha: o que estou fazendo em cada janela
+                if ev[1].get("evento") in ("fechou", "ocioso"):   # (Agent chamado que nunca começou; fechou: os dele)
+                    self.escritorio.largar_sessao(ev[1].get("session_id"), fechou=ev[1]["evento"] == "fechou")
                 if ev[1].get("evento") == "ferramenta" and ev[1].get("ferramenta") in ("Agent", "Task"):
                     self.escritorio.chamou_agente(str(ev[1].get("session_id") or "?"), ev[1].get("entrada"))
                 if ev[1].get("evento") in ("pedido", "fechou"):   # respondeu pelo app (ou fechou): o balão solta
@@ -7470,11 +7504,8 @@ class Claudinho:
                 self.guardar_ideia(ev[1], ev[2], ev[3])
             elif ev[0] == "escritorio_balao":
                 self.balao_pelo_escritorio(ev[1])
-            elif ev[0] == "pegar_recados":
-                ev[2]["recados"] = self.recados.pop(ev[1], None) or []
-                if ev[2]["recados"]:
-                    self.comentar("Entreguei seu recado no meio do trabalho.", duracao=3, prioridade=ESTADO)
-                ev[2]["evento"].set()
+            elif ev[0] == "recado_entregue":
+                self.comentar("Entreguei seu recado no meio do trabalho.", duracao=3, prioridade=ESTADO)
             elif ev[0] == "escritorio_pedido":
                 try:
                     ev[2]["texto"] = self.responder_pedido_pelo_escritorio(ev[1])
@@ -7501,6 +7532,7 @@ class Claudinho:
                 self.sessao_esperando(ev[1])
             elif ev[0] == "aviso":
                 s = self.sessoes.registrar(ev[1])
+                self.escritorio.largar_sessao(ev[1].get("session_id"))   # (Agent chamado que nunca começou)
                 self.esperas.pop(ev[1].get("session_id"), None)   # terminou: a espera dela acabou
                 self.relatorio_do_chat(ev[1], s)
                 self.lembrar_do_dia(ev[1])

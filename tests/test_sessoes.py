@@ -160,10 +160,51 @@ def test_relatorio_do_subagente_vem_da_entrega(tmp_path, monkeypatch, capsys):
 
 
 def test_recado_entra_no_meio_do_trabalho(monkeypatch, capsys):
+    import responder
     dados = {"hook_event_name": "PostToolUse", "session_id": "s1", "cwd": "D:/x", "tool_name": "Bash"}
+    responder.marcar_recado(sistema.DADOS, "s1", True)   # (o Claudinho marca ao guardar o recado)
     enviados, saida = rodar_hook(monkeypatch, capsys, dados, {"recados": ["para tudo e roda os testes"]})
     assert enviados[0][0] == "/recados"
     extra = json.loads(saida)["hookSpecificOutput"]
     assert extra["hookEventName"] == "PostToolUse" and extra["additionalContext"].endswith("para tudo e roda os testes")
     assert rodar_hook(monkeypatch, capsys, dados, {"recados": []})[1] == ""
     assert rodar_hook(monkeypatch, capsys, dados, None)[1] == ""   # Claudinho fechado
+
+
+def test_esc_sem_stop_sai_do_trabalhando_no_ocioso(tmp_path):
+    s = sessoes.Sessoes(tmp_path / "sessoes.json")
+    s.registrar(aviso("pedido", pedido="corrige o login"), agora=100)
+    s.registrar(aviso("ocioso"), agora=170)                      # o Notification idle_prompt, depois do Esc
+    assert s.ativas(agora=171)[0]["estado"] == "pronto"
+    s.registrar(dict(aviso("ocioso"), session_id="nunca-vista"), agora=172)
+    assert [x["sid"] for x in s.ativas(agora=173)] == ["s1"]     # ocioso não cria sessão
+
+
+def test_ferramentas_seguidas_gravam_espacado(tmp_path):
+    arq = tmp_path / "sessoes.json"
+    s = sessoes.Sessoes(arq)
+    s.registrar(aviso("pedido", pedido="a"), agora=100)          # mudou de estado: grava já
+    s.registrar(aviso("ferramenta", ferramenta="Read"), agora=100.5)
+    assert "lendo" not in arq.read_text(encoding="utf-8")         # só outra ferramenta: espera
+    s.gravar_se_preciso(agora=103)
+    assert "lendo" in arq.read_text(encoding="utf-8") and not (tmp_path / "sessoes.tmp").exists()
+
+
+def test_hook_sem_recado_nao_chama_o_claudinho(monkeypatch, capsys):
+    import responder
+    dados = {"hook_event_name": "PostToolUse", "session_id": "s:1/x", "cwd": "D:/lc-pedir", "tool_name": "Read"}
+    assert rodar_hook(monkeypatch, capsys, dados, {"recados": ["oi"]})[0] == []
+    responder.marcar_recado(sistema.DADOS, "s:1/x", True)         # (a mesma conta de caminho nos dois lados)
+    assert claudinho_notificar.arquivo_recado("s:1/x") == responder.arquivo_recado(sistema.DADOS, "s:1/x")
+    enviados, saida = rodar_hook(monkeypatch, capsys, dados, {"recados": ["oi"]})
+    assert enviados[0][0] == "/recados" and "oi" in saida
+    responder.marcar_recado(sistema.DADOS, "s:1/x", False)
+    assert not claudinho_notificar.arquivo_recado("s:1/x").exists()
+
+
+def test_hook_idle_prompt_vira_ocioso(monkeypatch, capsys):
+    dados = {"hook_event_name": "Notification", "session_id": "s1", "cwd": "D:/lc-pedir",
+             "notification_type": "idle_prompt", "message": "Claude is waiting for your input"}
+    enviados, _ = rodar_hook(monkeypatch, capsys, dados, None)
+    assert enviados == [("/aviso", {"projeto": "lc-pedir", "pasta": "D:/lc-pedir", "session_id": "s1",
+                                    "evento": "ocioso"})]

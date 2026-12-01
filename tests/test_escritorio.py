@@ -58,3 +58,16 @@ def test_gaveta_guarda_os_mais_novos_primeiro(tmp_path):
     for i in range(e.MAX_RELATORIOS + 5):
         esc.guardar(f"chat:{i}", "júnior", "p", f"t{i}", "x", agora=i + 1)
     assert len(esc.relatorios) == e.MAX_RELATORIOS and esc.relatorios[0]["titulo"] == f"t{e.MAX_RELATORIOS + 4}"
+
+
+def test_chat_que_fechou_leva_os_subagentes_e_o_chamado_sem_inicio(tmp_path):
+    esc = e.Escritorio(tmp_path / "r.json")
+    esc.agente_comecou({"session_id": "s1", "agent_id": "ag1", "agent_type": "Explore"}, agora=100)
+    esc.agente_comecou({"session_id": "s2", "agent_id": "ag2", "agent_type": "Explore"}, agora=100)
+    esc.chamou_agente("s1", {"subagent_type": "Plan"})
+    esc.largar_sessao("s1")                                      # terminou a rodada: o subagente pode estar no fundo
+    assert not esc.pendentes.get("s1") and set(esc.subagentes) == {"ag1", "ag2"}
+    esc.largar_sessao("s1", fechou=True)
+    assert set(esc.subagentes) == {"ag2"}
+    esc.estado([], agora=100 + 4 * 3600)                         # sem SubagentStop: sai depois de 3 h
+    assert not esc.subagentes

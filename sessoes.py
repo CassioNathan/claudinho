@@ -4,14 +4,17 @@ montada pelos avisos do hook (claudinho_notificar). Fica gravada em ~/.claudinho
 
 Estados: "trabalhando" (recebeu pedido ou está usando ferramenta), "esperando" (parou pedindo permissão ou com
 uma pergunta), "pronto" (terminou a rodada), "aberta" (abriu e ainda não fez nada). Sessão fechada sai da lista;
-a que ficou sem notícia por VELHA_S também (o app fechado à força não manda o SessionEnd).
+a que ficou sem notícia por VELHA_S também (o app fechado à força não manda o SessionEnd). Parada com Esc não manda
+Stop: o "ocioso" (o Notification idle_prompt, ~1 min depois) tira ela do "trabalhando".
 """
 import json
+import os
 import time
 from pathlib import Path
 
 VELHA_S = 8 * 3600
-TRAVADA_S = 20 * 60   # "trabalhando" sem notícia há tanto tempo: provavelmente fechou sem avisar
+TRAVADA_S = 10 * 60   # "trabalhando" sem notícia há tanto tempo: provavelmente fechou sem avisar
+GRAVAR_A_CADA_S = 2   # o sessoes.json era regravado inteiro a cada ferramenta de cada chat
 
 # a ferramenta do Claude Code em português, pra dizer o que estou fazendo agora
 FERRAMENTAS = {
@@ -43,6 +46,7 @@ class Sessoes:
     def __init__(self, arquivo=None):
         self.arquivo = Path(arquivo) if arquivo else None
         self.por_id = {}
+        self.sujo, self.gravado_em = False, 0.0
 
     def registrar(self, d, agora=None):
         """Um aviso do hook (o dict que chega em /aviso). Devolve a sessão atualizada (ou None se fechou)."""
@@ -51,8 +55,16 @@ class Sessoes:
         evento = d.get("evento") or "fim"   # o aviso antigo do Stop não manda "evento"
         if evento == "fechou":
             self.por_id.pop(sid, None)
-            self.gravar()
+            self.gravar(agora, ja=True)
             return None
+        if evento == "ocioso":   # parado esperando a próxima mensagem: se ainda constava "trabalhando", foi o Esc
+            s = self.por_id.get(sid)
+            if s and s["estado"] == "trabalhando":
+                s.update(estado="pronto", fazendo="")
+                self.contar_tempo(s, "trabalhando", agora)
+                s["visto"] = agora
+                self.gravar(agora)
+            return s
         s = self.por_id.setdefault(sid, {"sid": sid, "projeto": d.get("projeto") or "?", "pasta": d.get("pasta") or "",
                                          "estado": "aberta", "pedido": "", "fazendo": "", "desde": agora,
                                          "criada": agora})   # criada: o tempo de casa (cargo no escritório)
@@ -74,7 +86,7 @@ class Sessoes:
                 s["pedido"] = " ".join(str(d["pedido"]).split())[:200]
         self.contar_tempo(s, antes, agora)
         s["visto"] = agora
-        self.gravar()
+        self.gravar(agora, ja=s["estado"] != antes)   # mudou de estado: grava já; só outra ferramenta: espera um pouco
         return s
 
     @staticmethod
@@ -127,13 +139,26 @@ class Sessoes:
                 linhas.append(f"- {s['projeto']}: aberta, sem pedido ainda")
         return "\n".join(linhas)
 
-    def gravar(self):
+    def gravar(self, agora=None, ja=False):
+        """Grava no máximo a cada GRAVAR_A_CADA_S (o resto fica pro gravar_se_preciso, chamado pelo loop do app).
+        Arquivo temporário + troca: o MCP nunca lê o arquivo pela metade."""
+        agora = time.time() if agora is None else agora
+        self.sujo = True
+        if not ja and agora - self.gravado_em < GRAVAR_A_CADA_S:
+            return
+        self.sujo, self.gravado_em = False, agora
         if not self.arquivo:
             return
         try:
-            self.arquivo.write_text(json.dumps(list(self.por_id.values()), ensure_ascii=False), encoding="utf-8")
+            temp = self.arquivo.with_suffix(".tmp")
+            temp.write_text(json.dumps(list(self.por_id.values()), ensure_ascii=False), encoding="utf-8")
+            os.replace(temp, self.arquivo)
         except OSError:
-            pass
+            self.sujo = True
+
+    def gravar_se_preciso(self, agora=None):
+        if self.sujo:
+            self.gravar(agora)
 
     @classmethod
     def ler(cls, arquivo):

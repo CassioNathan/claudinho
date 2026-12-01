@@ -647,3 +647,17 @@ def test_vigia_de_loop():
 def test_modelo_auto(texto, modelo):
     import motores
     assert motores.modelo_auto(texto) == modelo
+
+
+def test_fichas_buscar_so_rele_quando_o_arquivo_muda(monkeypatch):
+    import fichas
+    fichas.gravar({"exe:code.exe": {"categoria": "programacao"}})
+    lidas = []
+    ler = fichas.ler
+    monkeypatch.setattr(fichas, "ler", lambda: lidas.append(1) or ler())
+    fichas._lido["marca"] = None
+    assert fichas.buscar("code.exe")["categoria"] == "programacao"
+    fichas.buscar("code.exe")["categoria"] = "mexido"            # (é cópia: não estraga o que ficou guardado)
+    assert fichas.buscar("code.exe")["categoria"] == "programacao" and len(lidas) == 1
+    fichas.gravar({"exe:code.exe": {"categoria": "trabalho", "x": 1}})
+    assert fichas.buscar("code.exe")["categoria"] == "trabalho" and len(lidas) == 2

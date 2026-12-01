@@ -179,6 +179,15 @@ class Escritorio:
                                                    "descricao": str(entrada.get("description") or "")[:120]})
         del self.pendentes[sid][:-8]
 
+    def largar_sessao(self, sid, fechou=False):
+        """O chat terminou a rodada (ou fechou): o Agent chamado que nunca começou sai da fila; fechou, os subagentes
+        dele também (sem o SubagentStop eles ficavam "trabalhando" por horas)."""
+        sid = str(sid or "?")
+        self.pendentes.pop(sid, None)
+        if fechou:
+            for aid in [aid for aid, a in self.subagentes.items() if a["pai"] == sid]:
+                del self.subagentes[aid]
+
     def agente_comecou(self, d, agora=None):
         agora = time.time() if agora is None else agora
         sid, aid = str(d.get("session_id") or "?"), str(d.get("agent_id") or "")
@@ -261,9 +270,9 @@ class Escritorio:
                    s.get("fazendo") or "", extra={"tarefa": (s.get("pedido") or "")[:80], "sid": sid,
                                                   "assunto": s.get("assunto") or s.get("pedido") or "",
                                                   "trabalhou_s": int(trabalhou), "casa_s": int(tempo)})
+        for aid in [aid for aid, a in self.subagentes.items() if agora - a["desde"] > 3 * 60 * 60]:
+            del self.subagentes[aid]   # subagente que nunca avisou que acabou: some depois de 3 h
         for a in self.subagentes.values():
-            if agora - a["desde"] > 3 * 60 * 60:   # subagente que nunca avisou que acabou: some depois de 3 h
-                continue
             pessoa(a["chave"], a["cargo"], a["projeto"], "trabalhando", a["descricao"] or a["tipo"],
                    extra={"tarefa": a["descricao"], "chefe": nome_de(f"chat:{a['pai']}")})
         for r in self.relatorios[:30]:   # quem já entregou relatório (e pode nem estar mais aqui) também tem rosto

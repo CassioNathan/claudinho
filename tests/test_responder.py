@@ -1,4 +1,4 @@
-"""A regra do tempo de responder um chat pelo balão (30 s pra começar, depois tempo pra escrever devagar)."""
+"""A regra do tempo de responder um chat pelo balão (pouco tempo pra começar, depois tempo pra escrever devagar)."""
 import responder
 
 
@@ -12,7 +12,7 @@ def test_prazo_muda_conforme_voce_age():
     p = pedido()
     assert responder.prazo(p) == responder.APARECER_S            # balão ainda nem apareceu
     p["mostrado"] = 10
-    assert responder.prazo(p) == 10 + responder.COMECAR_S        # apareceu: 30 s pra começar
+    assert responder.prazo(p) == 10 + responder.COMECAR_S        # apareceu: pouco tempo pra começar
     p["comecou"] = 35
     assert responder.prazo(p) == 35 + responder.ESCREVER_S       # começou: dá pra digitar devagar
     p["comecou"] = 700
@@ -35,3 +35,11 @@ def test_entregar_e_desistir():
     responder.desistir(q)
     responder.entregar(q, "tarde demais")
     assert q["texto"] is None
+
+
+def test_sem_comecar_nao_segura_o_chat_muito_tempo():
+    """Segurar o fim do chat deixa ele "trabalhando" no app: o mouse em cima recomeça o tempo, mas tem teto."""
+    p = pedido(mostrado=40)
+    assert responder.prazo(p) == responder.SEM_COMECAR_S
+    p["comecou"] = 41                                           # começou a responder: aí espera você escrever
+    assert responder.prazo(p) == 41 + responder.ESCREVER_S

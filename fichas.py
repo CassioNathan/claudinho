@@ -244,8 +244,20 @@ def completar_com_local(ficha, exe, info, site="", titulo="", pesquisa=""):
 
 
 # ---------- uso ----------
+_lido = {"marca": None, "fichas": {}}   # o fichas.json da última leitura (buscar roda a cada passo do loop)
+
+
 def buscar(exe, site=""):
-    return ler().get(chave(exe, site))
+    """A ficha desse programa/site (uma cópia). Só relê o arquivo quando ele muda: isso roda a cada ~100 ms."""
+    try:
+        st = ARQUIVO.stat()
+        marca = (st.st_mtime_ns, st.st_size)
+    except OSError:
+        marca = None
+    if marca != _lido["marca"]:
+        _lido.update(marca=marca, fichas=ler())
+    ficha = _lido["fichas"].get(chave(exe, site))
+    return dict(ficha) if isinstance(ficha, dict) else ficha
 
 
 def garantir(janela, site="", titulo_aba=""):

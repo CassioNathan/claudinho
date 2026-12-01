@@ -16,6 +16,7 @@ aberta, não faz nada. Nunca bloqueia nem quebra o Claude Code.
 """
 import json
 import os
+import re
 import sys
 import urllib.request
 from pathlib import Path
@@ -124,6 +125,11 @@ def leve(entrada, campos=CAMPOS_LEVES, limite=300):
     return {k: str(entrada[k])[:limite] for k in campos if entrada.get(k) not in (None, "")}
 
 
+def arquivo_recado(sid):
+    """O sinal de recado pra esse chat (a mesma conta do responder.arquivo_recado): sem ele, nem chama o Claudinho."""
+    return DADOS / "recados" / (re.sub(r"[^\w-]", "_", str(sid or "?"))[:120] or "_")
+
+
 def enviar(caminho, corpo, espera=1.5):
     """POST no Claudinho com a chave dele. Devolve o corpo da resposta (ou None: ele não está aberto)."""
     try:   # a chave que o Claudinho criou: sem ela ele recusa (qualquer programa poderia mandar aviso falso)
@@ -195,6 +201,8 @@ def main():
     if evento == "PermissionRequest":
         return pedir_permissao(dados, base)
     if evento == "PostToolUse":   # recado seu (mandado pelo escritório) com o chat trabalhando: entra já, no meio
+        if not arquivo_recado(dados.get("session_id")).exists():   # (roda em toda ferramenta: sem recado, nada de rede)
+            return
         try:
             recados = json.loads(enviar("/recados", base, espera=3) or b"{}").get("recados") or []
         except Exception:
@@ -232,6 +240,12 @@ def main():
             pass
         return
     if evento == "Notification":
+        if dados.get("notification_type") == "idle_prompt":   # parado esperando mensagem (inclusive depois de um Esc,
+            try:                                                # que não manda Stop): sai do "trabalhando"
+                enviar("/aviso", dict(base, evento="ocioso"))
+            except Exception:
+                pass
+            return
         if not esperando_voce(dados):
             return
         corpo = {"evento": "espera", "projeto": projeto, "pasta": cwd, "session_id": dados.get("session_id"),

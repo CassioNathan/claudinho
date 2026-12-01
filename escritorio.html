@@ -483,7 +483,8 @@ function gato(t) {
 async function buscar() {
   try {
     const visivel = document.visibilityState === "visible" ? "?visivel=1" : "";   // aberto e na tela: o Claudinho vem pra cá
-    const r = await fetch("/api/escritorio" + visivel, {headers: {"X-Token": TOKEN}, cache: "no-store"});
+    const foco = visivel && document.hasFocus() ? "&foco=1" : "";   // e na frente: você olhando (o Pode/Não espera mais)
+    const r = await fetch("/api/escritorio" + visivel + foco, {headers: {"X-Token": TOKEN}, cache: "no-store"});
     if (!r.ok) return;
     dados = await r.json();
     sincronizar();

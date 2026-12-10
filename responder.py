@@ -3,7 +3,8 @@
 O gancho do chat (Stop: terminou; PermissionRequest do AskUserQuestion: pergunta com opções) fica esperando aqui
 enquanto você decide. A regra do tempo:
 
-- o balão ainda nem apareceu (fila, resumo sendo feito): até APARECER_S, depois desiste;
+- o balão ainda nem apareceu (fila, resumo sendo feito): até APARECER_S, depois desiste. Esperando a vez atrás de
+  outro balão importante (outro chat que terminou, a revisão do Júnior): até o teto SEM_COMECAR_S (`na_fila`);
 - apareceu: COMECAR_S pra você começar (clicar em "responder", escolher). O mouse em cima ("estou lendo") recomeça
   esse tempo, mas ele falando NÃO: a fala longa segurava o chat como "trabalhando" no app por minutos;
 - sem começar, nunca mais que SEM_COMECAR_S no total: segurar o fim do chat deixa ele pendente no app;
@@ -37,6 +38,8 @@ def prazo(pedido):
         limite = pedido["comecou"] + ESCREVER_S
     elif pedido.get("mostrado"):
         limite = pedido["mostrado"] + COMECAR_S
+    elif pedido.get("na_fila"):   # esperando a vez atrás de outro balão: o teto, que já é curto, é o limite
+        limite = pedido["criado"] + SEM_COMECAR_S
     else:
         limite = pedido["criado"] + APARECER_S
     if not pedido.get("comecou"):
@@ -71,6 +74,14 @@ def pendente(pedido):
 def comecou(pedido):
     if pedido is not None and not pedido.get("comecou"):
         pedido["comecou"] = time.time()
+
+
+def na_fila(pedido):
+    """O balão dele está esperando outro sair da tela (ou foi empurrado de volta pra fila): o tempo pra começar só
+    conta quando ele aparecer de novo, dentro do teto SEM_COMECAR_S."""
+    if pedido is not None and not pedido.get("comecou"):
+        pedido["na_fila"] = True
+        pedido.pop("mostrado", None)
 
 
 def mostrado(pedido, de_novo=False):

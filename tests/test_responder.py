@@ -43,3 +43,18 @@ def test_sem_comecar_nao_segura_o_chat_muito_tempo():
     assert responder.prazo(p) == responder.SEM_COMECAR_S
     p["comecou"] = 41                                           # começou a responder: aí espera você escrever
     assert responder.prazo(p) == 41 + responder.ESCREVER_S
+
+
+def test_esperando_a_vez_nao_vence_antes_do_teto_e_recomeca_ao_aparecer():
+    """Outro chat terminou junto (ou a revisão empurrou o aviso de volta): o tempo pra aparecer vira o teto."""
+    p = pedido()
+    responder.na_fila(p)
+    assert responder.prazo(p) == responder.SEM_COMECAR_S         # e não os APARECER_S
+    p["mostrado"] = 30
+    responder.na_fila(p)                                        # empurrado de volta: o tempo de começar recomeça depois
+    assert "mostrado" not in p and responder.prazo(p) == responder.SEM_COMECAR_S
+    responder.mostrado(p)
+    assert responder.prazo(p) <= responder.SEM_COMECAR_S         # (o teto continua valendo)
+    q = pedido(comecou=5)
+    responder.na_fila(q)                                        # já começou a responder: não mexe
+    assert not q.get("na_fila")

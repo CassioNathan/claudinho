@@ -814,6 +814,7 @@
         <div class="info"><div class="titulo">🧠 Motor de IA</div><div class="desc">Ao trocar, a conversa recomeça.</div></div>
         <div class="segmentos" id="motores">
           <button data-v="claude_code">Claude Code</button><button data-v="api">Chave da API</button>
+          <button data-v="openai">GPT</button><button data-v="gemini">Gemini</button>
           <button data-v="ollama">IA local</button><button data-v="nenhum">Nenhum</button>
         </div>
         <div class="motor-detalhe" id="detalheMotor"></div>
@@ -1768,8 +1769,9 @@ function tabelaAcoes(m) {
     <select class="campo" data-acao-modelo="${id}" style="flex:0 0 120px">${opcoes.map(([mid, mnome]) =>
       `<option value="${mid}"${(m.modelos_acao || {})[id] === mid ? " selected" : ""}>${mnome}</option>`).join("")}</select></div>`;
   }).join("");
+  const dica = (m.provedores || {})[m.atual] ? "Equilibrado acerta mais, Rápido gasta menos" : "Sonnet acerta mais, Haiku gasta menos";
   return `<div style="margin-top:14px"><b>Modelo por ação</b></div>
-    <div class="desc" style="margin-bottom:4px">Sonnet acerta mais, Haiku gasta menos, <b>Local 🏠</b> é de graça no seu PC.</div>${linhas}`;
+    <div class="desc" style="margin-bottom:4px">${dica}, <b>Local 🏠</b> é de graça no seu PC.</div>${linhas}`;
 }
 function ligarAcoes(caixa, m) {
   for (const s of caixa.querySelectorAll("[data-acao-modelo]"))
@@ -1779,6 +1781,52 @@ function ligarAcoes(caixa, m) {
       [...caixa.querySelectorAll("[data-acao-modelo]")].map(x => [x.dataset.acaoModelo, x.value])));
 }
 const ESFORCOS = [["low", "baixo"], ["medium", "médio"], ["high", "alto"], ["xhigh", "muito alto"], ["max", "máximo"]];
+const NUVENS = ["claude_code", "api", "openai", "gemini"];
+const escHtml = s => String(s ?? "").replace(/[&<>"]/g, c => ({"&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;"})[c]);
+// GPT e Gemini: colar a chave, salvar (ele confere com a conta) e pronto; os modelos ele escolhe sozinho
+function montarProvedor(caixa, m, situacao) {
+  const prov = m.atual, p = m.provedores[prov];
+  const passos = p.chave ? "" : `<ol style="margin:8px 0 0 18px;padding:0">
+      <li>Clique em <b>Pegar a chave</b>: abre o site da ${p.empresa}${prov === "gemini" ? " (é grátis, entre com a conta Google)" : ""}.</li>
+      <li>Crie a chave, copie e cole aqui embaixo.</li><li>Clique em <b>Salvar</b>. Pronto: ele confere sozinho.</li></ol>`;
+  const nomes = Object.fromEntries(m.modelos.map(([id, nome]) => [id, nome.split(" · ")[0]]));
+  const daConta = p.modelos.filter(id => /^(gpt|o\d|chatgpt|gemini|gemma)/.test(id));
+  const niveis = ["haiku", "sonnet", "opus"].map(n => `<div class="linha" style="padding:6px 0">
+      <div class="info"><div class="titulo" style="font-size:13px">${nomes[n] || n}</div></div>
+      <select class="campo" data-nivel="${n}" style="flex:0 0 240px">
+        <option value="">automático (${escHtml(p.niveis[n])})</option>
+        ${daConta.map(id => `<option value="${escHtml(id)}"${p.escolhidos[n] === id ? " selected" : ""}>${escHtml(id)}</option>`).join("")}
+      </select></div>`).join("");
+  caixa.innerHTML = `${situacao}<p style="margin:8px 0 0">${escHtml(p.aviso)}</p>${passos}
+    <div class="linha-campo"><input id="chaveProv" class="campo" type="password" autocomplete="off"
+      placeholder="${p.chave ? "chave salva — cole outra pra trocar" : p.dica}">
+      <button class="botao principal" id="salvarChave">Salvar</button>
+      ${p.chave ? '<button class="botao" id="apagarChave">Apagar</button>' : ""}
+      <button class="botao" id="siteChave">Pegar a chave</button></div>
+    ${p.erro ? `<div class="aviso-pc" style="margin-top:8px">⚠ ${escHtml(p.erro)}</div>` : ""}
+    ${p.chave ? `<div style="margin-top:12px"><b>Modelo do chat</b></div>
+      <div class="modelos-locais">${m.modelos.map(([id, nome, desc]) => `<div class="modelo-local${id === m.chat_modelo ? " ativo" : ""}"
+        data-chat-modelo="${id}"><b>${escHtml(nome.split(" · ")[0])}</b>${escHtml(nome.split(" · ")[1] || desc)}</div>`).join("")}</div>
+      <div style="margin-top:14px"><b>Qual modelo é cada nível</b></div>
+      <div class="desc">Automático: o mais novo da sua conta. Escolha outro se quiser.</div>${niveis}
+      ${tabelaAcoes(m)}` : ""}`;
+  document.getElementById("salvarChave").onclick = () => {
+    const v = document.getElementById("chaveProv").value.trim();
+    if (v) acao(`chave_provedor:${prov}:${v}`, "chave salva, conferindo… 🔑");
+  };
+  const apagar = document.getElementById("apagarChave");
+  if (apagar) apagar.onclick = () => acao(`chave_provedor:${prov}:`, "chave apagada");
+  document.getElementById("siteChave").onclick = () => acao(`site_chave:${prov}`, "abri o site da chave");
+  if (!p.chave) return;
+  ligarAcoes(caixa, m);
+  for (const c of caixa.querySelectorAll("[data-chat-modelo]")) c.onclick = () => mudar("chat_modelo", c.dataset.chatModelo);
+  for (const sel of caixa.querySelectorAll("[data-nivel]"))
+    sel.onchange = () => {   // manda todos os provedores (o painel guarda um só dicionário)
+      const todos = Object.fromEntries(Object.entries(m.provedores).map(([k, v]) => [k, {...v.escolhidos}]));
+      todos[prov] = Object.fromEntries([...caixa.querySelectorAll("[data-nivel]")].filter(x => x.value).map(x => [x.dataset.nivel, x.value]));
+      mudar("modelos_provedor", todos);
+    };
+}
 function montarMotor() {
   const m = estado.motor;
   for (const b of document.querySelectorAll("#motores button")) {
@@ -1788,7 +1836,7 @@ function montarMotor() {
   const [pronto, motivo] = m.pronto;
   const situacao = pronto ? '<span class="status-ext ok">pronto ✓</span>' : `<span class="status-ext">${motivo}</span>`;
   const caixa = document.getElementById("detalheMotor");
-  const assinatura = JSON.stringify([m.atual, m.api_chave, m.ollama, m.ollama_modelo, m.ollama_pensar, m.pronto, m.chat_modelo, m.chat_esforco, m.modelos_acao]);
+  const assinatura = JSON.stringify([m.atual, m.api_chave, m.ollama, m.ollama_modelo, m.ollama_pensar, m.pronto, m.chat_modelo, m.chat_esforco, m.modelos_acao, m.provedores, m.modelos]);
   if (assinatura === motorMontado) return;  // não apaga o que você está digitando (o painel atualiza a cada 3 s)
   motorMontado = assinatura;
   if (m.atual === "claude_code") {
@@ -1818,6 +1866,8 @@ function montarMotor() {
     };
     const apagar = document.getElementById("apagarChave");
     if (apagar) apagar.onclick = () => acao("api_chave:", "chave apagada");
+  } else if ((m.provedores || {})[m.atual]) {
+    montarProvedor(caixa, m, situacao);
   } else if (m.atual === "ollama") {
     const o = m.ollama, b = o.baixando;
     const cartoes = Object.entries(m.modelos_ollama).map(([id, info]) => {
@@ -2095,7 +2145,7 @@ async function escolherModoIA(id) {
   const m = estado.motor, acoes = {...(m.modelos_acao || {})};
   for (const t of TAREFAS_LOCAIS) acoes[t] = id === "hibrido" ? "local" : (acoes[t] === "local" ? "haiku" : acoes[t]);
   if (id !== "local") {
-    if (!["claude_code", "api"].includes(m.atual)) { await mudar("motor", "claude_code"); m.atual = "claude_code"; }
+    if (!NUVENS.includes(m.atual)) { await mudar("motor", "claude_code"); m.atual = "claude_code"; }
     await mudar("modelos_acao", acoes);
     m.modelos_acao = acoes;
   } else {
@@ -2141,9 +2191,12 @@ function desenharCerebro(caixa) {
   // o híbrido usa sempre o leve; o "Só local" usa o escolhido em Motor de IA
   const modelo = modo === "hibrido" ? "qwen3:1.7b" : (m.ollama_modelo || "qwen3:1.7b"), b = o.baixando || {};
   const tem = (o.modelos || []).some(n => n === modelo || n === modelo + ":latest");
-  const nuvemOk = ["claude_code", "api"].includes(m.atual) && m.pronto && m.pronto[0];
+  const nuvemOk = NUVENS.includes(m.atual) && m.pronto && m.pronto[0];
+  const prov = (m.provedores || {})[m.atual];
   const linhas = [];
-  if (modo !== "local") linhas.push(nuvemOk ? "✓ <b>Claude</b>: pronto." : m.claude
+  if (modo !== "local" && prov) linhas.push(nuvemOk ? `✓ <b>${prov.nome}</b>: pronto.`
+    : `☁️ <b>${prov.nome}</b>: falta a chave. Em Sistema → Motor de IA, clique em ${prov.nome} e siga os 3 passos.`);
+  else if (modo !== "local") linhas.push(nuvemOk ? "✓ <b>Claude</b>: pronto." : m.claude
     ? "☁️ <b>Claude Code</b>: instalado, falta o login. Abra um terminal, rode <code>claude</code> e digite <code>/login</code>."
     : '☁️ <b>Claude Code</b>: ainda não está neste PC. Instale (claude.com/claude-code), rode <code>claude</code> e faça o <code>/login</code>.');
   if (modo !== "nuvem") {

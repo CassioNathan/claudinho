@@ -116,7 +116,8 @@ CONFIG_PADRAO = {
     "emojis": True,                      # reações em pixel art que sobem do lado dele de vez em quando
     "visual": dict(skins.VISUAL_PADRAO),  # skin: cor do corpo + um adereço por espaço (escolhe no painel)
     "personalidade": "claudinho",        # "claudinho" ou "ultron" (piadas, banco de frases e chat)
-    "motor": "claude_code",              # quem pensa: claude_code, api (chave da Anthropic), ollama (local), nenhum
+    "motor": "claude_code",              # quem pensa: claude_code, api (chave da Anthropic), openai (GPT), gemini, ollama (local), nenhum
+    "modelos_provedor": {},              # GPT/Gemini: {provedor: {nível: modelo}} escolhido no painel (vazio: o mais novo da conta)
     "ollama_modelo": "qwen3:1.7b",       # modelo local (o leve, ou o gemma3:4b que enxerga a tela)
     "ollama_pensar": False,              # chat local pensa antes de responder (mais certo, bem mais lento)
     "voz": False,                        # comando por voz: chamou o apelido, o chat abre e ele escuta
@@ -225,7 +226,7 @@ FALAS_NO_HISTORICO = {"aviso", "notificacoes", "atualizacao", "revisao"}  # entr
 # o que o painel pode mudar (o resto do config.json é só pra quem edita o arquivo)
 CHAVES_PAINEL = ["visual", "movimento", "seguir_mouse_entre_monitores", "comentar_tela", "modo_junior", "permissao_pelo_balao", "responder_pelo_balao", "resumir_avisos", "jogo_canto", "comentar_a_cada_minutos",
                  "chance_haiku", "modo_tdah", "modo_avaliacao", "vendado", "ver_tela", "ver_musica", "avisar_versao", "tour_feito", "novidades_vistas", "navegador_claude", "emojis", "borda", "borda_forca", "tamanho",
-                 "esquetes", "aviso_segundos", "lembrancas", "personalidade", "mestre", "motor", "atalhos_programas", "programas_bloqueados", "rotinas", "comandos_meus", "aprender_fluxos", "tarefas", "fatos", "sempre_pode", "memoria_auto", "iniciativa", "habilidades", "vendedor", "voz_interromper", "voz_roteador", "voz_sem_comando",
+                 "esquetes", "aviso_segundos", "lembrancas", "personalidade", "mestre", "motor", "modelos_provedor", "atalhos_programas", "programas_bloqueados", "rotinas", "comandos_meus", "aprender_fluxos", "tarefas", "fatos", "sempre_pode", "memoria_auto", "iniciativa", "habilidades", "vendedor", "voz_interromper", "voz_roteador", "voz_sem_comando",
                  "ollama_modelo", "ollama_pensar", "chat_modelo", "chat_esforco", "modelos_acao", "voz", "voz_apelidos", "voz_silencio", "voz_encerrar", "voz_fala", "so_fala", "voz_saudacao", "voz_comandos", "voz_pausar_midia", "voz_abaixar_outros", "voz_detector", "voz_guardar_chamadas", "voz_vocabulario", "voz_voz", "voz_limpar", "voz_reconhecimento", "voz_travar_nivel", "voz_volume", "voz_tom", "voz_continua", "voz_microfone", "voz_sons", "voz_modelo_fala"]
 NOMES_ESQUETES = {
     "ideia": "💡 Tive uma ideia", "inseto": "🐞 Caça ao bug", "deploy": "🚀 Deploy rapidinho",
@@ -308,6 +309,7 @@ ESPERA_REPETIR_S = 120            # chat do Claude Code esperando você: no máx
 # eu seguro, o chat fica parado ("trabalhando" no app) e o pedido não aparece lá: por isso pouco tempo
 ESPERA_PERMISSAO_FORA_S = 60
 ESPERA_PERMISSAO_ESCRITORIO_S = 840   # com o escritório na frente (ou o celular olhando): dá tempo de responder pelo card
+AVISO_CEDE_S = 8   # outro chat terminou e espera a vez: o aviso na tela (sem "responder" pendente) cede depois disso
 ESPERA_PERMISSAO_FILA_S = 20   # na fila atrás de outro Pode/Não, sem aparecer: volta pro app em vez de vencer escondido
 
 
@@ -730,6 +732,7 @@ def carregar_config():
     if cfg.get("chat_esforco") not in ESFORCOS:
         cfg["chat_esforco"] = CONFIG_PADRAO["chat_esforco"]
     cfg["modelos_acao"] = motores.modelos_validos(cfg.get("modelos_acao"))
+    cfg["modelos_provedor"] = motores.escolhidos_validos(cfg.get("modelos_provedor"))
     cfg["tarefas"] = tarefas.validar_lista(cfg.get("tarefas"))
     cfg["fatos"] = validar_fatos(cfg.get("fatos"))
     cfg["sempre_pode"] = validar_sempre(cfg.get("sempre_pode"))
@@ -741,7 +744,7 @@ def carregar_config():
         cfg["atalho_whatsapp"] = CONFIG_PADRAO["atalho_whatsapp"]
     gravar_json(CONFIG, cfg)
     escrever_perfil(cfg["mestre"])
-    motores.configurar(cfg["motor"], cfg["ollama_modelo"], cfg["modelos_acao"])
+    motores.configurar(cfg["motor"], cfg["ollama_modelo"], cfg["modelos_acao"], cfg["modelos_provedor"])
     motores.CONFIG["pensar"] = cfg["ollama_pensar"]
     return cfg
 
@@ -2328,6 +2331,7 @@ class Claudinho:
         self.respondendo_a = None   # a fala do balão em que você abriu a conversa: a sua mensagem é resposta a ela
         self.chat = self.criar_chat()
         threading.Thread(target=self.chat.aquecer, daemon=True).start()
+        self.conferir_provedor()
         self.fala = fala.Fala(lambda: self.cfg)   # a voz dele (Piper): só fala nas conversas por voz
         self.fala_em_fluxo = False                 # a resposta atual já está sendo falada frase a frase
         self.stt_teste = ""                        # resultado do "testar a chave" do reconhecimento na nuvem
@@ -3315,6 +3319,19 @@ class Claudinho:
             sistema.guardar_segredo("api_chave", chave)
             self.comentar("Chave guardada (criptografada pelo Windows). 🔑" if chave else "Chave apagada.",
                           duracao=4, prioridade=ESTADO)
+        elif acao.startswith("chave_provedor:"):   # GPT ou Gemini: guarda e já confere com a conta (a lista de modelos)
+            _, provedor, chave = (acao.split(":", 2) + ["", ""])[:3]
+            if provedor in motores.PROVEDORES:
+                sistema.guardar_segredo(motores.PROVEDORES[provedor]["segredo"], chave.strip())
+                motores._LISTAS.pop(provedor, None)
+                if chave.strip():
+                    self.conferir_provedor(provedor, avisar=True)
+                else:
+                    self.comentar("Chave apagada.", duracao=4, prioridade=ESTADO)
+        elif acao.startswith("site_chave:"):   # "pegar a chave": a página do provedor
+            provedor = acao.split(":", 1)[1]
+            if provedor in motores.PROVEDORES:
+                webbrowser.open(motores.PROVEDORES[provedor]["site"])
         elif acao.startswith("ollama_baixar:"):
             motores.baixar_modelo(acao.split(":", 1)[1].strip())
         elif acao == "ollama_site":
@@ -3515,6 +3532,8 @@ class Claudinho:
             valor = valor if valor in ESFORCOS else self.cfg["chat_esforco"]
         elif chave == "modelos_acao":
             valor = motores.modelos_validos(dict(self.cfg["modelos_acao"], **(valor if isinstance(valor, dict) else {})))
+        elif chave == "modelos_provedor":
+            valor = motores.escolhidos_validos(valor)
         elif chave == "voz_microfone":
             valor = str(valor).strip()[:80]
         elif chave == "voz_modelo_fala":
@@ -3551,7 +3570,9 @@ class Claudinho:
             self.comentar("Beleza: quando precisar, eu uso o seu navegador (clicar e digitar eu pergunto antes)."
                           if valor else "Ok, não mexo mais no seu navegador.", duracao=4, prioridade=ESTADO)
         elif chave == "modelos_acao":
-            motores.configurar(self.cfg["motor"], self.cfg["ollama_modelo"], valor)
+            motores.configurar(self.cfg["motor"], self.cfg["ollama_modelo"], valor, self.cfg["modelos_provedor"])
+        elif chave == "modelos_provedor":   # vale da próxima pergunta em diante, sem recomeçar a conversa
+            motores.configurar(self.cfg["motor"], self.cfg["ollama_modelo"], self.cfg["modelos_acao"], valor)
         elif chave == "ollama_pensar":   # vale da próxima pergunta em diante, sem recomeçar a conversa
             motores.CONFIG["pensar"] = valor
         elif chave in ("chat_modelo", "chat_esforco") and hasattr(self.chat, "modelo"):
@@ -3631,10 +3652,11 @@ class Claudinho:
                         for t in self.cfg["tarefas"]],
             "motor": {"atual": self.cfg["motor"], "pronto": motores.disponivel(), "claude": sistema.claude_instalado(),
                       "api_chave": bool(motores.chave_api()), "ollama": motores.ollama_status(),
+                      "provedores": motores.estado_provedores(),
                       "modelos_ollama": motores.MODELOS_OLLAMA, "ollama_modelo": self.cfg["ollama_modelo"],
                       "ollama_pensar": self.cfg["ollama_pensar"], "chat_modelo": self.cfg["chat_modelo"], "chat_esforco": self.cfg["chat_esforco"],
                       "modelos_acao": self.cfg["modelos_acao"],
-                      "modelos": [[k, m["nome"], m["desc"]] for k, m in {**motores.MODELOS, "auto": motores.AUTO}.items()]},
+                      "modelos": self.modelos_do_painel()},
             "voz": {"estado": self.voz.estado, "microfones": voz.microfones(), "detector": self.estado_detector()},
             "stt": {"provedores": [{"id": k, "nome": i["nome"]} for k, i in stt.PROVEDORES.items()],
                     "chave": bool(sistema.ler_segredo("stt_chave")), "teste": self.stt_teste,
@@ -3963,8 +3985,27 @@ class Claudinho:
                 p["ok"] = None   # (nem sim nem não: o pedido aparece normal no app)
                 p["evento"].set()
 
+    def avisos_esperando_vez(self):
+        """Os chats que terminaram e ainda esperam a vez na tela (o balão de outro na frente): o "responder" deles não
+        vence por isso (responder.na_fila); e o aviso da tela cede a vez quando já deu tempo de ver."""
+        importante = self.balao and (self.balao.tipo == "permissao"
+                                     or (self.balao.dados or {}).get("prioridade", FALA) >= IMPORTANTE)
+        if not importante:
+            return
+        na_fila = [p for p in (self.resposta_pendente(f.get("dados") or {}) for f in self.falas if f.get("tipo") == "aviso")
+                   if p and not p.get("mostrado")]
+        for p in na_fila:
+            responder.na_fila(p)
+        if not na_fila or self.balao.tipo != "aviso" or self.balao.hover or self.balao.interagiu:
+            return
+        atual = self.resposta_pendente((self.balao.dados or {}).get("dados") or {})
+        mostrado_em = (self.balao.dados or {}).get("mostrada_em", time.time())
+        if not atual and time.time() - mostrado_em >= AVISO_CEDE_S:   # já deu pra ver e ele não espera resposta
+            self.fechar_balao()
+
     def vigiar_respostas_chat(self):
         self.soltar_se_no_app()
+        self.avisos_esperando_vez()
         for sid in [sid for sid, p in self.respostas_chat.items() if not responder.pendente(p)]:
             del self.respostas_chat[sid]
         if self.balao and self.balao.tipo == "aviso" and self.balao.hover:
@@ -4966,6 +5007,9 @@ class Claudinho:
                 t.estado in ("comecando", "rodando") for t in self.autonomas.values()) or any(
                 g.estado == "juntando" for g in self.grupos.values())
         if self.permissao and self.permissao["evento"].is_set():  # respondida ou esgotou o tempo
+            fora = self.permissao.get("fora")
+            if fora and not self.permissao.get("ok"):   # voltou pro app sem resposta: o chat fica parado lá, então
+                self.esperas.pop(fora.get("session_id") or fora.get("pasta") or "?", None)   # o aviso pode sair
             self.permissao = None
             if self.balao and self.balao.tipo == "permissao":
                 self.fechar_balao()
@@ -4995,6 +5039,7 @@ class Claudinho:
                 self.fechar_balao()
             elif nova == FIXO and atual == IMPORTANTE and not lendo:   # a revisão passa na frente até de aviso,
                 self.falas.insert(1, self.balao.dados)                 # que volta pra fila logo atrás dela
+                responder.na_fila(self.resposta_pendente((self.balao.dados or {}).get("dados") or {}))
                 self.fechar_balao()
         # piada e comentário à toa que esperaram demais (a conversa, um aviso) já perderam a graça
         for velha in [f for f in self.falas if f.get("piada") and time.time() - f["criada"] > 60]:
@@ -5009,6 +5054,7 @@ class Claudinho:
             voz = (not self.voz_ocupada() or proxima["tipo"] == "resposta" or proxima.get("falado")
                    or (proxima.get("urgente") and self.falando == PAPO))
             if voz and (not self.ocupado or proxima["tipo"] == "resposta" or proxima.get("urgente")):
+                proxima["mostrada_em"] = time.time()
                 self.mostrar(self.falas.popleft())
         pensando = self.ocupado or self.olhando_forcado or self.lendo_notificacoes
         rotulo = (self.usou_ferramenta if isinstance(self.usou_ferramenta, str) else
@@ -5479,8 +5525,9 @@ class Claudinho:
         fala = self.resumo_do_comeco_do_dia() or (None if self.em_assunto() else self.hora_da_pausa(agora))
         if fala:
             self.ultima_iniciativa = agora
+            # FALA, não IMPORTANTE: o aviso de um chat que terminou passa na frente (ele tem pressa: o "responder")
             self.enfileirar({"tipo": "comentario", "texto": fala, "duracao": 25, "dizer": fala.split("\n")[0],
-                             "continuar": True}, IMPORTANTE)
+                             "continuar": True}, FALA)
 
     def tarefas_de_hoje(self):
         fim_do_dia = time.mktime(time.strptime(time.strftime("%Y-%m-%d") + " 23:59", "%Y-%m-%d %H:%M"))
@@ -6101,12 +6148,23 @@ class Claudinho:
             self.entrada.entry.insert(0, texto)
 
     # ---------- motor de IA (painel → Sistema) ----------
+    def modelos_do_painel(self):
+        """Os níveis (rápido, equilibrado, esperto e auto) com o nome que valem no motor de agora."""
+        motor = self.cfg["motor"]
+        if motor in motores.PROVEDORES:
+            niveis = [[n, f"{nome} · {motores.modelo_do_nivel(motor, n)}", motores.MODELOS[n]["desc"]]
+                      for n, nome in motores.NIVEIS.items()]
+            return niveis + [["auto", motores.AUTO["nome"], "rápido no simples, equilibrado no difícil"]]
+        return [[k, m["nome"], m["desc"]] for k, m in {**motores.MODELOS, "auto": motores.AUTO}.items()]
+
     def criar_chat(self):
         """O chat do balão, do motor escolhido (o do Claude Code é um processo; os outros guardam a conversa aqui)."""
         ao_usar = lambda nome, entrada: self.eventos.put(("ferramenta", nome, entrada))  # noqa: E731
         motor = self.cfg["motor"]
         if motor == "api":
             return motores.ChatAPI(lambda: self.instrucoes_chat("api"), ao_usar)
+        if motor in motores.PROVEDORES:
+            return motores.ChatProvedor(motor, lambda: self.instrucoes_chat(motor), ao_usar, modelo=self.cfg["chat_modelo"])
         if motor == "ollama":
             return motores.ChatOllama(lambda: self.instrucoes_chat("ollama"), ao_usar)
         if motor == "nenhum":
@@ -6123,18 +6181,23 @@ class Claudinho:
                     "rede, mas é menos esperto")
         elif motor == "api":
             onde = "o Claude, da Anthropic, pela API (chave do usuário)"
+        elif motor in motores.PROVEDORES:
+            info = motores.PROVEDORES[motor]
+            nivel = motores.modelo_auto("") if self.cfg["chat_modelo"] == "auto" else self.cfg["chat_modelo"]
+            onde = (f"o {info['nome']} ({motores.modelo_do_nivel(motor, nivel)}), da {info['empresa']}, pela chave do "
+                    "usuário, na nuvem")
         elif motor == "nenhum":
             onde = "nenhuma IA: só os comandos prontos"
         else:
             nome = {**motores.MODELOS, "auto": motores.AUTO}.get(self.cfg["chat_modelo"], {}).get("nome", self.cfg["chat_modelo"])
             onde = f"o Claude ({nome.split()[0]}), da Anthropic, pelo Claude Code do usuário, na nuvem"
         return (f"Seu cérebro agora: {onde}. Dá pra trocar no painel, em Sistema → Motor de IA: Claude (Claude Code "
-                "ou API) ou Ollama, local.")
+                "ou API), GPT, Gemini ou Ollama, local.")
 
     def instrucoes_chat(self, motor):
         """O "system" dos chats que não são o Claude Code (esse lê o CLAUDE.md sozinho e usa os ajudantes por Bash)."""
         partes = [PROMPT_PERSONA]
-        if motor == "api":
+        if motor == "api" or motor in motores.PROVEDORES:
             partes.append(PROMPT_FERRAMENTAS_API)
         partes.append(PERSONALIDADES_CHAT.get(self.cfg["personalidade"], ""))
         partes.append("\nQuem é o usuário (o seu mestre):\n" + texto_do_mestre(self.cfg["mestre"]))
@@ -6148,12 +6211,30 @@ class Claudinho:
         self.mem.nova_conversa()
         self.chat = self.criar_chat()
         threading.Thread(target=self.chat.aquecer, daemon=True).start()
-        nomes = {"claude_code": "Claude Code", "api": "a API da Anthropic", "ollama": "um modelo local",
-                 "nenhum": "nenhum motor (modo econômico)"}
+        self.conferir_provedor()
+        nomes = {"claude_code": "Claude Code", "api": "a API da Anthropic", "openai": "o GPT, da OpenAI",
+                 "gemini": "o Gemini, do Google", "ollama": "um modelo local", "nenhum": "nenhum motor (modo econômico)"}
         ok, motivo = motores.disponivel()
         self.comentar(f"Agora eu penso com {nomes[self.cfg['motor']]}." + ("" if ok or self.cfg["motor"] == "nenhum"
                                                                             else f" Só falta: {motivo}."),
                       duracao=5, prioridade=ESTADO)
+
+    def conferir_provedor(self, provedor=None, avisar=False):
+        """GPT/Gemini: pede à conta a lista de modelos (confere a chave e escolhe o mais novo de cada nível), em
+        segundo plano. `avisar`: acabou de salvar a chave, então diz se deu certo."""
+        provedor = provedor or self.cfg["motor"]
+        if provedor not in motores.PROVEDORES or not motores.chave_de(provedor):
+            return
+
+        def conferir():
+            ids = motores.listar_modelos(provedor)
+            if avisar:
+                erro = (motores._LISTAS.get(provedor) or {}).get("erro")
+                nome = motores.PROVEDORES[provedor]["nome"]
+                self.eventos.put(("comentario_estado", f"Não deu pra usar a chave do {nome}: {erro}" if erro else
+                                  f"Chave do {nome} guardada (criptografada pelo Windows) e conferida: "
+                                  f"{len(ids)} modelos na conta. 🔑"))
+        threading.Thread(target=conferir, daemon=True).start()
 
     def ver_conversa(self):
         """A conversa inteira em balões (conversa.html), numa janela que acompanha as mensagens novas."""
@@ -7504,6 +7585,8 @@ class Claudinho:
                 self.guardar_ideia(ev[1], ev[2], ev[3])
             elif ev[0] == "escritorio_balao":
                 self.balao_pelo_escritorio(ev[1])
+            elif ev[0] == "comentario_estado":   # (de uma thread: a chave do GPT/Gemini conferida)
+                self.comentar(ev[1], duracao=7, prioridade=ESTADO)
             elif ev[0] == "recado_entregue":
                 self.comentar("Entreguei seu recado no meio do trabalho.", duracao=3, prioridade=ESTADO)
             elif ev[0] == "escritorio_pedido":

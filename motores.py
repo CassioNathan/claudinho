@@ -2,6 +2,8 @@
 
     claude_code  o Claude Code instalado e logado (comando `claude`) — é o que já existia
     api          uma chave da API da Anthropic (SDK oficial `anthropic`): paga por uso, sem Claude Code
+    openai       uma chave da OpenAI (GPT): paga por uso
+    gemini       uma chave do Google AI Studio (Gemini): tem plano grátis, com limite por dia
     ollama       um modelo local pelo Ollama (127.0.0.1:11434): grátis, mas usa o PC de quem roda
     nenhum       sem IA: o Claudinho segue com banco de frases, música, esquetes…
 
@@ -17,13 +19,14 @@ import shutil
 import subprocess
 import threading
 import time
+import urllib.error
 import urllib.request
 
 import consumo
 import seguranca
 import sistema
 
-MOTORES = ("claude_code", "api", "ollama", "nenhum")
+MOTORES = ("claude_code", "api", "openai", "gemini", "ollama", "nenhum")
 # A tabela única dos modelos do Claude: o painel mostra nome/descrição, o consumo usa o preço (US$ por milhão de
 # tokens: entrada, saída) e o resto usa o id. O `claude --model haiku` cai em versão antiga (haiku 4.5, sonnet 4.6,
 # opus 4.7): o Claudinho pede o id completo
@@ -75,12 +78,21 @@ TAREFAS_LOCAL = ("piadas", "avisos", "roteador", "autonomo")   # autonomo: respo
 MODELO_HIBRIDO = "qwen3:1.7b"   # o leve (~1,4 GB): o híbrido usa ele mesmo com o "Só local" no modelo maior
 
 CONFIG = {"motor": "claude_code", "ollama_modelo": "qwen3:1.7b", "modelos": dict(TAREFAS_PADRAO),
+          "escolhidos": {},   # GPT/Gemini: o modelo que você escolheu pra cada nível (vazio: o mais novo da conta)
           "pensar": False}   # pensar: só o chat local (as tarefas do híbrido seguem sem pensar, pela pressa)  # o .pyw atualiza
 
 
-def configurar(motor, ollama_modelo, modelos=None):
+def configurar(motor, ollama_modelo, modelos=None, escolhidos=None):
     CONFIG.update(motor=motor if motor in MOTORES else "claude_code", ollama_modelo=ollama_modelo,
-                  modelos=modelos_validos(modelos))
+                  modelos=modelos_validos(modelos), escolhidos=escolhidos_validos(escolhidos))
+
+
+def escolhidos_validos(escolhidos):
+    """{provedor: {nível: id do modelo}} do painel, só com provedor e nível que existem."""
+    escolhidos = escolhidos if isinstance(escolhidos, dict) else {}
+    return {p: {n: str(m).strip()[:80] for n, m in (escolhidos.get(p) or {}).items()
+                if n in NIVEIS and isinstance(m, str) and m.strip()}
+            for p in PROVEDORES if isinstance(escolhidos.get(p), dict)}
 
 
 def modelos_validos(modelos):
@@ -323,6 +335,211 @@ def _completar_api(prompt, imagens, modelo, max_tokens, tarefa):
     return _texto_da_resposta(r)
 
 
+# ---------- GPT (OpenAI) e Gemini (Google): os dois falam o mesmo formato de chamada (chat completions) ----------
+# Os nomes dos modelos mudam o tempo todo: com a chave salva, o Claudinho pede a lista à conta e escolhe sozinho o mais
+# novo de cada nível (os padrões abaixo); no painel dá pra trocar. Sem lista (sem internet), vai a reserva.
+NIVEIS = {"haiku": "Rápido ⚡", "sonnet": "Equilibrado 🧠", "opus": "Esperto 🦉"}   # (os apelidos do Claude por dentro)
+PROVEDORES = {
+    "openai": {
+        "nome": "GPT", "empresa": "OpenAI", "url": "https://api.openai.com/v1", "segredo": "openai_chave",
+        "site": "https://platform.openai.com/api-keys", "dica": "sk-…", "max": "max_completion_tokens",
+        "aviso": "Paga por uso (platform.openai.com). Fica criptografada pelo Windows.",
+        "niveis": {"haiku": [r"gpt-[\d.]+-nano", r"gpt-[\d.]+-mini"], "sonnet": [r"gpt-[\d.]+-mini"],
+                   "opus": [r"gpt-[\d.]+"]},
+        "reserva": {"haiku": "gpt-5-nano", "sonnet": "gpt-5-mini", "opus": "gpt-5"},
+    },
+    "gemini": {
+        "nome": "Gemini", "empresa": "Google", "url": "https://generativelanguage.googleapis.com/v1beta/openai",
+        "segredo": "gemini_chave", "site": "https://aistudio.google.com/apikey", "dica": "AIza…", "max": "max_tokens",
+        "aviso": ("Tem plano grátis (Google AI Studio, sem cartão), com limite de pedidos por dia. No grátis o Google "
+                  "pode usar o que recebe pra melhorar os modelos. Fica criptografada pelo Windows."),
+        # o Pro não entra no plano grátis: o "Esperto" fica no Flash (dá pra escolher o Pro no painel)
+        "niveis": {"haiku": [r"gemini-[\d.]+-flash-lite", r"gemini-flash-lite-latest"],
+                   "sonnet": [r"gemini-[\d.]+-flash", r"gemini-flash-latest"],
+                   "opus": [r"gemini-[\d.]+-flash", r"gemini-flash-latest"]},
+        "reserva": {"haiku": "gemini-flash-lite-latest", "sonnet": "gemini-flash-latest", "opus": "gemini-flash-latest"},
+    },
+}
+NUVEM = ("claude_code", "api", *PROVEDORES)
+_LISTAS = {}   # provedor → {"ids": [...], "erro": None | "o motivo", "visto": time}
+
+
+class LimiteEstourado(RuntimeError):
+    """O plano (grátis, no Gemini) não deixa mais pedidos agora: o híbrido cai pro modelo local."""
+
+
+def chave_de(provedor):
+    return sistema.ler_segredo(PROVEDORES[provedor]["segredo"])
+
+
+def _erro_http(provedor, e):
+    nome = PROVEDORES[provedor]["nome"]
+    try:
+        corpo = e.read().decode("utf-8", "replace")
+        detalhe = ((json.loads(corpo).get("error") or {}).get("message") or corpo) if corpo else ""
+    except Exception:
+        detalhe = ""
+    if isinstance(e, dict):   # (veio de um pedaço do fluxo)
+        detalhe = str(e.get("message") or e)
+    codigo = e.get("code") if isinstance(e, dict) else getattr(e, "code", 0)
+    codigo = int(codigo) if str(codigo).isdigit() else 0
+    if codigo in (401, 403):
+        return RuntimeError(f"a chave do {nome} foi recusada: confira ela no painel (Sistema → Motor de IA)")
+    if codigo == 429:
+        return LimiteEstourado(f"o limite do {nome} estourou por agora ({detalhe[:160]})".replace(" ()", ""))
+    return RuntimeError(f"o {nome} respondeu {codigo or 'erro'}: {detalhe[:300]}")
+
+
+def _http(provedor, caminho, corpo=None, timeout=120, fluxo=False):
+    """Uma chamada ao provedor. Com `fluxo`, devolve a resposta aberta (o SSE é lido por quem chamou)."""
+    chave = chave_de(provedor)
+    if not chave:
+        raise RuntimeError(f"falta a chave do {PROVEDORES[provedor]['nome']} (painel → Sistema → Motor de IA)")
+    pedido = urllib.request.Request(PROVEDORES[provedor]["url"] + caminho,
+                                    data=json.dumps(corpo).encode("utf-8") if corpo is not None else None,
+                                    headers={"Authorization": f"Bearer {chave}", "Content-Type": "application/json"})
+    try:
+        r = urllib.request.urlopen(pedido, timeout=timeout)
+    except urllib.error.HTTPError as e:
+        raise _erro_http(provedor, e) from None
+    if fluxo:
+        return r
+    with r:
+        return json.loads(r.read().decode("utf-8"))
+
+
+def listar_modelos(provedor):
+    """Pede à conta os modelos que ela pode usar (e assim confere a chave). Guarda em _LISTAS; nunca levanta erro."""
+    estado = _LISTAS.setdefault(provedor, {"ids": [], "erro": None, "visto": 0.0})
+    try:
+        dados = _http(provedor, "/models", timeout=20)
+        ids = sorted({str(m.get("id") or "").removeprefix("models/") for m in dados.get("data") or []} - {""})
+        estado.update(ids=ids, erro=None, visto=time.time())
+    except Exception as e:
+        estado.update(erro=str(e), visto=time.time())
+    return estado["ids"]
+
+
+def _versao(modelo):
+    return tuple(int(n) for n in re.findall(r"\d+", modelo.split("-", 2)[1] if modelo.count("-") else ""))
+
+
+def modelo_do_nivel(provedor, nivel):
+    """O modelo desse nível: o que você escolheu no painel, senão o mais novo da lista da conta, senão a reserva."""
+    escolhido = (CONFIG.get("escolhidos") or {}).get(provedor, {}).get(nivel)
+    if escolhido:
+        return escolhido
+    nivel = nivel if nivel in NIVEIS else "haiku"
+    ids = (_LISTAS.get(provedor) or {}).get("ids") or []
+    for padrao in PROVEDORES[provedor]["niveis"][nivel]:
+        achados = [m for m in ids if re.fullmatch(padrao, m)]
+        if achados:
+            return max(achados, key=_versao)
+    return PROVEDORES[provedor]["reserva"][nivel]
+
+
+def estado_provedores():
+    """Pro painel: chave salva?, a lista da conta, o que está escolhido e o que vale em cada nível."""
+    return {p: {"nome": info["nome"], "empresa": info["empresa"], "dica": info["dica"], "aviso": info["aviso"],
+                "chave": bool(chave_de(p)), "modelos": (_LISTAS.get(p) or {}).get("ids") or [],
+                "erro": (_LISTAS.get(p) or {}).get("erro"),
+                "escolhidos": dict((CONFIG.get("escolhidos") or {}).get(p) or {}),
+                "niveis": {n: modelo_do_nivel(p, n) for n in NIVEIS}}
+            for p, info in PROVEDORES.items()}
+
+
+def _imagem_url(bloco):
+    """O bloco de imagem do Claude (base64) no formato desses provedores."""
+    fonte = bloco.get("source") or {}
+    return {"type": "image_url", "image_url": {"url": f"data:{fonte.get('media_type', 'image/jpeg')};base64,"
+                                                      f"{fonte.get('data', '')}"}}
+
+
+def _ferramentas(provedor):
+    """As FERRAMENTAS do chat (formato do Claude) no formato de "functions". O Gemini não aceita additionalProperties."""
+    saida = []
+    for f in FERRAMENTAS:
+        esquema = dict(f["input_schema"])
+        if provedor == "gemini":
+            esquema.pop("additionalProperties", None)
+        saida.append({"type": "function", "function": {"name": f["name"], "description": f["description"],
+                                                       "parameters": esquema}})
+    return saida
+
+
+def _corpo(provedor, modelo, mensagens, max_tokens, ferramentas=None, fluxo=False):
+    # pensar pouco: rápido e barato. O pensamento sai do mesmo limite de tokens da resposta, por isso a folga
+    corpo = {"model": modelo, "messages": mensagens, PROVEDORES[provedor]["max"]: max_tokens + 2048,
+             "reasoning_effort": "low"}
+    if ferramentas:
+        corpo["tools"] = ferramentas
+    if fluxo:
+        corpo["stream"] = True
+        if provedor == "openai":
+            corpo["stream_options"] = {"include_usage": True}
+    return corpo
+
+
+def _pedir(provedor, corpo, timeout=180, ao_texto=None, parar=lambda: False):
+    """Uma rodada. Devolve (texto, chamadas de ferramenta, uso). Com `ao_texto`, vem em fluxo (pedaço a pedaço).
+    Modelo que não aceita o "reasoning_effort" (400): tenta de novo sem ele."""
+    try:
+        return _rodada(provedor, corpo, timeout, ao_texto, parar)
+    except RuntimeError as e:
+        if "reasoning" not in str(e).lower() or "reasoning_effort" not in corpo or isinstance(e, LimiteEstourado):
+            raise
+        return _rodada(provedor, {k: v for k, v in corpo.items() if k != "reasoning_effort"}, timeout, ao_texto, parar)
+
+
+def _rodada(provedor, corpo, timeout, ao_texto, parar):
+    if not ao_texto:
+        r = _http(provedor, "/chat/completions", {k: v for k, v in corpo.items() if k not in ("stream", "stream_options")},
+                  timeout=timeout)
+        msg = ((r.get("choices") or [{}])[0].get("message") or {})
+        return (msg.get("content") or "").strip(), msg.get("tool_calls") or [], r.get("usage") or {}
+    texto, chamadas, uso = "", {}, {}
+    with _http(provedor, "/chat/completions", corpo, timeout=timeout, fluxo=True) as r:
+        for linha in r:
+            linha = linha.decode("utf-8", "replace").strip()
+            if not linha.startswith("data:"):
+                continue
+            dado = linha[5:].strip()
+            if dado == "[DONE]":
+                break
+            pedaco = json.loads(dado)
+            if pedaco.get("error"):
+                raise _erro_http(provedor, pedaco["error"])
+            uso = pedaco.get("usage") or uso
+            for escolha in pedaco.get("choices") or []:
+                delta = escolha.get("delta") or {}
+                if delta.get("content"):
+                    texto += delta["content"]
+                    ao_texto(delta["content"])
+                for c in delta.get("tool_calls") or []:   # a chamada chega em pedaços: junta pelo índice
+                    atual = chamadas.setdefault(c.get("index", len(chamadas)), {"id": "", "type": "function",
+                                                                                "function": {"name": "", "arguments": ""}})
+                    atual["id"] = c.get("id") or atual["id"]
+                    f = c.get("function") or {}
+                    atual["function"]["name"] += f.get("name") or ""
+                    atual["function"]["arguments"] += f.get("arguments") or ""
+            if parar():
+                break
+    return texto.strip(), [chamadas[i] for i in sorted(chamadas)], uso
+
+
+def _registrar_uso(tarefa, uso):
+    """Os tokens entram no consumo do painel; o custo em US$ fica de fora (a tabela de preços é só a do Claude)."""
+    consumo.registrar(tarefa, 0.0, uso.get("prompt_tokens") or 0, uso.get("completion_tokens") or 0)
+
+
+def _completar_provedor(provedor, prompt, imagens, nivel, max_tokens, timeout, tarefa):
+    conteudo = [{"type": "text", "text": prompt}, *[_imagem_url(b) for b in imagens if b.get("type") == "image"]]
+    texto, _, uso = _pedir(provedor, _corpo(provedor, modelo_do_nivel(provedor, nivel),
+                                            [{"role": "user", "content": conteudo}], max_tokens), timeout=timeout)
+    _registrar_uso(tarefa, uso)
+    return texto
+
+
 # ---------- Ollama (modelo local) ----------
 _OLLAMA_STATUS = {"visto": 0.0, "rodando": False, "modelos": []}
 BAIXANDO = {"modelo": None, "feito": 0, "total": 0, "erro": None}
@@ -499,6 +716,11 @@ def disponivel():
         return (True, "") if sistema.claude_instalado() else (False, "o Claude Code não está instalado")
     if motor == "api":
         return (True, "") if chave_api() else (False, "falta a chave da API")
+    if motor in PROVEDORES:
+        if not chave_de(motor):
+            return False, f"falta a chave do {PROVEDORES[motor]['nome']}"
+        erro = (_LISTAS.get(motor) or {}).get("erro")
+        return (False, erro) if erro and "recusada" in erro else (True, "")
     if motor == "ollama":
         status = ollama_status()
         if not status["rodando"]:
@@ -513,26 +735,33 @@ def ve_imagem():
     """O motor atual enxerga o print da tela?"""
     if CONFIG["motor"] == "ollama":
         return bool(MODELOS_OLLAMA.get(CONFIG["ollama_modelo"], {}).get("visao"))
-    return CONFIG["motor"] in ("claude_code", "api")
+    return CONFIG["motor"] in NUVEM
 
 
 def completar(prompt, imagens=(), tarefa="piadas", max_tokens=600, timeout=180):
     """Uma pergunta, uma resposta (piadas, comentário de música, resumos). `tarefa` escolhe o modelo
     (TAREFAS_PADRAO, ajustável no painel). Erro vira exceção."""
     motor = CONFIG["motor"]
-    if motor in ("claude_code", "api") and modelo_da(tarefa) == LOCAL:   # híbrido: tenta o local, de graça
+    if motor in NUVEM and modelo_da(tarefa) == LOCAL:   # híbrido: tenta o local, de graça
         if local_pode(imagens):
             try:
                 return _completar_ollama(prompt, list(imagens), max_tokens, timeout, modelo_hibrido())
             except Exception:
                 pass   # o Ollama caiu no meio: a nuvem resolve (com o Haiku)
     imagens = list(imagens) if ve_imagem() else []
-    if motor in ("claude_code", "api"):   # vai pra nuvem: chave, token e cartão que vieram na tela/aviso ficam aqui
+    if motor in NUVEM:   # vai pra nuvem: chave, token e cartão que vieram na tela/aviso ficam aqui
         prompt = seguranca.tirar_segredos(prompt)
     if motor == "claude_code":
         return _completar_claude_code(prompt, imagens, na_nuvem(tarefa), timeout, tarefa)
     if motor == "api":
         return _completar_api(prompt, imagens, na_nuvem(tarefa), max_tokens, tarefa)
+    if motor in PROVEDORES:
+        try:
+            return _completar_provedor(motor, prompt, imagens, na_nuvem(tarefa), max_tokens, timeout, tarefa)
+        except LimiteEstourado:   # o plano (grátis) acabou por agora: o modelo local segura, se puder
+            if not local_pode(imagens):
+                raise
+            return _completar_ollama(prompt, list(imagens), max_tokens, timeout, modelo_hibrido())
     if motor == "ollama":
         return _completar_ollama(prompt, imagens, max_tokens, timeout)
     raise RuntimeError("sem motor de IA")
@@ -728,7 +957,96 @@ class ChatOllama(ChatSimples):
                 return None, None, f"o modelo local não respondeu ({e})"
 
 
+class ChatProvedor(ChatSimples):
+    """O chat do balão pelo GPT ou pelo Gemini: mesmas ferramentas do chat pela API (música, abrir, ver a tela) e a
+    resposta em fluxo, frase a frase, pra voz começar a falar logo. `modelo`: o nível (haiku/sonnet/opus) ou "auto"."""
+    FLUXO = True
+
+    def __init__(self, provedor, instrucoes, ao_usar_ferramenta=None, modelo="haiku"):
+        super().__init__(instrucoes, ao_usar_ferramenta)
+        self.provedor = provedor
+        self.auto = modelo == "auto"
+        self.modelo = "haiku" if self.auto else modelo
+        self.esforco = None   # (o painel mexe nisso no Claude Code; aqui não tem)
+
+    def _usar_ferramenta(self, chamada, vigia, imagens):
+        """Roda uma chamada de ferramenta e devolve o texto do resultado (o print vai em `imagens`, numa mensagem
+        de usuário depois: a resposta de ferramenta desses provedores só aceita texto)."""
+        nome = (chamada.get("function") or {}).get("name") or ""
+        try:
+            entrada = json.loads((chamada.get("function") or {}).get("arguments") or "{}")
+        except ValueError:
+            entrada = {}
+        entrada = entrada if isinstance(entrada, dict) else {}
+        if vigia.preso(nome, entrada):
+            return ("Você já fez exatamente isso: pare de repetir e responda com o que já tem (ou diga o que não "
+                    "deu certo).")
+        if nome == "ver_tela":
+            self.ao_usar_ferramenta(nome, {})
+            try:
+                conteudo = ver_tela(entrada.get("alvo"))
+            except Exception as e:
+                return f"não consegui tirar o print: {e}"
+            if isinstance(conteudo, str):
+                return conteudo
+            imagens.extend(_imagem_url(b) for b in conteudo if b.get("type") == "image")
+            return " ".join(b.get("text", "") for b in conteudo if b.get("type") == "text") + " (a imagem vem a seguir)"
+        argumentos = [str(a) for a in entrada.get("argumentos") or []]
+        self.ao_usar_ferramenta(nome, {"command": " ".join([nome, *argumentos])})
+        return rodar_ajudante(nome, argumentos)
+
+    def perguntar(self, texto, imagem=None, modelo=None, ao_frase=None):
+        """Devolve (resposta, sid, erro), como o ChatClaude."""
+        self.ultimo_uso = time.time()
+        texto = seguranca.tirar_segredos(texto)   # (vai pra nuvem)
+        nivel = modelo or (modelo_auto(texto) if self.auto else self.modelo)
+        nome_modelo = modelo_do_nivel(self.provedor, nivel)
+        conteudo = [{"type": "text", "text": texto}, *([_imagem_url(imagem)] if imagem else [])]
+        conversa = [{"role": "system", "content": self.instrucoes()}, *self.mensagens,
+                    {"role": "user", "content": conteudo}]
+        with self.trava:
+            try:
+                self.interrompido = False
+                vigia = seguranca.VigiaDeLoop()
+                pendente = [""]
+
+                def ao_texto(pedaco):   # em fluxo: cada frase pronta vai pra fala enquanto o resto ainda vem
+                    frases, pendente[0] = frases_completas(pendente[0] + pedaco)
+                    for frase in frases:
+                        ao_frase(frase)
+
+                resposta = ""
+                for _ in range(8):   # no máximo 8 idas e voltas de ferramenta
+                    if self.interrompido:
+                        return "✋ Parei.", None, None
+                    resposta, chamadas, uso = _pedir(
+                        self.provedor, _corpo(self.provedor, nome_modelo, conversa, 4000, _ferramentas(self.provedor),
+                                              fluxo=bool(ao_frase)),
+                        ao_texto=ao_texto if ao_frase else None, parar=lambda: self.interrompido)
+                    _registrar_uso("chat", uso)
+                    if not chamadas:
+                        break
+                    conversa.append({"role": "assistant", "content": resposta or None, "tool_calls": chamadas})
+                    imagens = []
+                    for c in chamadas:
+                        conversa.append({"role": "tool", "tool_call_id": c.get("id") or "",
+                                         "content": self._usar_ferramenta(c, vigia, imagens)})
+                    if imagens:
+                        conversa.append({"role": "user", "content": [{"type": "text", "text": "O print pedido:"},
+                                                                     *imagens]})
+                if ao_frase and pendente[0].strip():
+                    ao_frase(pendente[0].strip())
+                if self.interrompido:
+                    return "✋ Parei.", None, None
+                self.modelos_usados = [nome_modelo]
+                # na memória da conversa fica só o texto (o print pesaria em todas as perguntas seguintes)
+                self._guardar(("[print da tela] " if imagem else "") + texto, resposta)
+                return resposta, None, None
+            except Exception as e:
+                return None, None, str(e)
+
+
 class ChatNenhum(ChatSimples):
     def perguntar(self, texto, imagem=None, modelo=None, ao_frase=None):
         return None, None, ("Estou sem motor de IA, então não consigo conversar. Escolha um no painel "
-                            "(Sistema → Motor de IA): Claude Code, chave da API ou um modelo local.")
+                            "(Sistema → Motor de IA): Claude Code, chave da API, GPT, Gemini ou um modelo local.")

@@ -189,6 +189,16 @@ As coisas em `~/.claudinho` são deste PC e não vão pro Git.
   chat não pode mais usar `sleep` (bloqueado): PC rápido segue logo, PC lento espera o que precisar. Achou mais de uma pasta (ex.: "LC Pedir" tem _API e _WEB dentro) ou nenhuma: devolve a
   lista e o chat pergunta. O chat faz tarefas com etapas de uma vez: abrir_projeto → atalhos_conhecidos → atalho →
   ver_tela(janela=…) pra conferir; e não fecha programa pra "consertar".
+- **`escrever_codigo(tarefa, arquivos, pasta)` e `codigo_local_status()`** (`codigo_local.py`): o Claude manda o **modelo
+  local de código** (Qwen3-Coder 30B-A3B pelo Ollama, `ollama pull qwen3-coder:30b`, ~19 GB) escrever, de graça, e ele
+  devolve só TEXTO (arquivo inteiro por `### caminho` ou diff): não grava nada, não roda nada e não chama ferramenta;
+  o Claude confere, aplica e testa. Bom pra trabalho braçal bem especificado (função, testes, conversão); decisão de
+  design e código crítico ficam com o Claude. Só lê arquivo de dentro das pastas liberadas (até 8, ~36 mil caracteres no
+  total), nunca segredo (`.env`, chave, token), e tira chave/token do que lê e do que devolve. Recusa com jogo em tela
+  cheia, Ollama fechado, modelo não baixado ou pouca memória livre (o tamanho do modelo menos a VRAM livre da placa, mais
+  3 GB de margem: ~16 GB numa placa de 6 GB); um pedido por vez; o modelo sai da RAM 3
+  min depois. Contexto de 16 mil tokens (`CONTEXTO`). Cada pedido vira uma linha em `~/.claudinho/codigo_local.jsonl`.
+  Trocar de modelo: `"modelo_codigo"` no `config.json`.
 - **Rotinas de sites** (extensão + `rotinas.py`): você ensina mostrando. No navegador, ícone da extensão do Claudinho →
   **Liberar este site** (o navegador pede a permissão só daquele site) → **⏺ Gravar rotina**, faz o caminho (cliques, o
   que digitar, Enter) e, pra ele ler uma lista, **📖 Marcar área pra ler**: o que está sob o mouse fica destacado com o

@@ -69,6 +69,7 @@ from assunto import Assunto
 import sessoes
 import responder
 import autonomo
+import tarefa_local
 import escritorio
 import celular
 import ajustes_chat
@@ -1635,6 +1636,9 @@ def iniciar_servidor(eventos):
                             EXT["espera"].pop(ident, None)
                         resultado = pedido["resultado"] or {"ok": False, "erro": "a extensão não respondeu a tempo"}
                         return self.responder(200, json.dumps(resultado, ensure_ascii=False).encode("utf-8"))
+                    if self.path == "/ext/mcp" and dados.get("acao") == "tarefa_local_estado" and APP:
+                        texto = APP.estado_tarefa_local(dados.get("dados") or {})
+                        return self.responder(200, json.dumps({"texto": texto}, ensure_ascii=False).encode("utf-8"))
                     if self.path == "/ext/mcp" and str(dados.get("acao")).startswith("whatsapp_"):
                         try:   # WhatsApp: ler e abrir conversa leva uns segundos e não mexe na tela: faz aqui mesmo
                             texto = APP.whatsapp_para_chat(str(dados.get("acao")), dados.get("dados") or {})
@@ -2311,6 +2315,7 @@ class Claudinho:
         self.falas_escritorio = {}   # chave → {"fala", "ate", "atividade", "atividade_ate"} (IA local, tempo livre)
         self.ia_escritorio_em, self.ia_escritorio_rodando = 0.0, False
         self.autonomas = {}   # id → autonomo.Tarefa (subchats trabalhando sozinhos num worktree)
+        self.tarefas_locais = {}   # id → tarefa_local.TarefaLocal (o modelo local fazendo, pedido por uma sessão)
         self.grupos = {}      # id → autonomo.Grupo (um trabalho em partes, em paralelo)
         self.respostas_chat = {}   # session_id → chat do Claude Code esperando você responder pelo balão (responder.py)
         self.recados = {}          # session_id → mensagens que você mandou pelo escritório com o chat trabalhando: vão
@@ -4086,6 +4091,72 @@ class Claudinho:
                 f"separado de {projeto} e vou respondendo sozinho; no fim aviso com o branch pronto. Diga isso a ele em "
                 "uma frase curta, sem repetir o plano.")
 
+    # ---------- tarefas do modelo local (tarefa_local.py), mandadas por uma sessão do Claude Code ----------
+    MAX_TAREFAS_LOCAIS = 3   # (o modelo roda um pedido por vez: as outras esperam a vez dele)
+
+    def nova_tarefa_local(self, dados):
+        avisar = lambda tipo, tarefa, **extra: self.eventos.put(("tarefa_local", tipo, tarefa, extra))  # noqa: E731
+        t = tarefa_local.TarefaLocal(dados.get("pedido"), str(dados.get("pasta") or ""),
+                                     testes=dados.get("testes") if isinstance(dados.get("testes"), dict) else None,
+                                     verificar=dados.get("verificar"), arquivos=dados.get("arquivos") or [],
+                                     plano=dados.get("plano"), avisar=avisar)
+        erro = t.conferir()
+        if not erro and not projetos._dentro_das_liberadas(t.pasta):
+            erro = (f"a pasta {t.pasta} não está liberada no painel do Claudinho (Privacidade → pastas que ele pode "
+                    "ler): o usuário precisa liberar")
+        ativas = sum(x.estado in ("aguardando_pode", "comecando", "rodando") for x in self.tarefas_locais.values())
+        if not erro and ativas >= self.MAX_TAREFAS_LOCAIS:
+            erro = f"já tem {ativas} tarefas do modelo local na fila; espere uma terminar"
+        if erro:
+            return f"não comecei: {erro}"
+        t.projeto = t.pasta.name
+        self.tarefas_locais[t.id] = t
+        if t.contrato:
+            self.comecar_tarefa_local(t)
+            return (f"[{t.id}] aceita: o modelo local vai implementar até `{t.verificar}` passar com os "
+                    f"{len(t.testes)} arquivo(s) de teste, num worktree separado de {t.projeto}. "
+                    f"Acompanhe com esperar_tarefa(\"{t.id}\").")
+        t.estado = "aguardando_pode"
+        self.enfileirar({"tipo": "comentario", "duracao": None, "autonoma": {"fase": "local", "tarefa": t},
+                         "texto": (f"Uma sessão do Claude Code pediu pro modelo local fazer no {t.projeto} (sem teste "
+                                   f"pra conferir):\n{t.pedido}" + (f"\n\n{t.plano[:400]}" if t.plano else "")),
+                         "dizer": f"Posso fazer com o modelo local no {t.projeto}? {t.pedido[:120]}"}, IMPORTANTE)
+        return (f"[{t.id}] aguardando o Pode do usuário no balão (tarefa avulsa, sem teste). "
+                f"Acompanhe com esperar_tarefa(\"{t.id}\").")
+
+    def comecar_tarefa_local(self, t):
+        threading.Thread(target=t.rodar, daemon=True).start()
+        self.comentar(f"Peguei uma tarefa pro {t.projeto}: faço com o modelo local, num canto separado"
+                      + (" até os testes passarem." if t.contrato else "."), duracao=6, prioridade=ESTADO)
+
+    def estado_tarefa_local(self, dados):
+        """Pro esperar_tarefa e o ver_tarefas (roda na thread do servidor: só lê)."""
+        qual = str(dados.get("id") or "").strip()
+        if qual:
+            t = self.tarefas_locais.get(qual)
+            return t.descrever(completo=bool(dados.get("completo"))) if t else f"não achei a tarefa {qual}"
+        return "\n".join(t.descrever() for t in list(self.tarefas_locais.values())) or "nenhuma tarefa do modelo local"
+
+    def evento_tarefa_local(self, tipo, t, extra):
+        base = {"session_id": f"local-{t.id}", "projeto": f"{t.projeto} 🧠", "pasta": str(t.worktree or t.pasta)}
+        if tipo == "comecou":
+            self.sessoes.registrar(dict(base, evento="pedido", pedido=t.pedido))
+        elif tipo == "rodada":
+            gravados = extra.get("gravados") or []
+            self.sessoes.registrar(dict(base, evento="ferramenta", ferramenta="Task", entrada={
+                "description": f"rodada {t.rodadas} do modelo local" + (f": {', '.join(gravados[:3])}" if gravados else "")}))
+        elif tipo in ("pronta", "falhou", "parada"):
+            self.sessoes.registrar(dict(base, evento="fim", resumo=f"{tipo}: {t.motivo}"[:200]))
+            self.escritorio.guardar(f"chat:local-{t.id}", "freela", t.projeto, t.pedido[:200],
+                                    f"{t.motivo}\n\n(branch {t.branch})")
+            if tipo == "pronta":
+                self.comentar(f"✓ {t.projeto}, pelo modelo local: {t.motivo}. Branch {t.branch}; quem pediu confere "
+                              "e junta.", duracao=15, prioridade=IMPORTANTE)
+            else:
+                self.comentar(f"No {t.projeto}, modelo local: {'não deu' if tipo == 'falhou' else 'parei'} "
+                              f"({t.motivo}). O que ele tentou está no branch {t.branch}.", duracao=15,
+                              prioridade=IMPORTANTE)
+
     def comecar_autonoma(self, proposta):
         avisar = lambda tipo, tarefa, **extra: self.eventos.put(("autonoma", tipo, tarefa, extra))  # noqa: E731
         decidir = lambda prompt: motores.completar(prompt, tarefa="autonomo", max_tokens=200, timeout=120)  # noqa: E731
@@ -4487,6 +4558,18 @@ class Claudinho:
 
     def balao_autonoma(self, fala):
         a = fala["autonoma"]
+        if a["fase"] == "local":   # tarefa avulsa (sem teste) de uma sessão do Claude Code: precisa do seu Pode
+            t = a["tarefa"]
+
+            def pode():
+                self.fechar_balao()
+                self.comecar_tarefa_local(t)
+
+            def nao():
+                self.fechar_balao()
+                t.estado, t.motivo, t.fim = "recusada", "o usuário disse não", time.time()
+            return Balao(self, "comentario", fala["texto"], titulo="🧠 tarefa pro modelo local?",
+                         botoes=[("Pode", pode, True), ("Não", nao, False)])
         if a["fase"] == "plano":
             def sim():
                 self.fechar_balao()
@@ -5398,6 +5481,8 @@ class Claudinho:
             return self.ajuste_pelo_chat(acao, dados)
         if acao == "autonoma":   # fazer sozinho num subchat (autonomo.py): o plano vai pro Pode/Não do balão
             return self.propor_autonoma(dados)
+        if acao == "tarefa_local":   # uma sessão do Claude Code mandou (codigo_local_mcp.py): o modelo local faz
+            return self.nova_tarefa_local(dados)
         if acao == "autonomas":
             em_grupo = {t.id for g in self.grupos.values() for t in g.partes}
             return "\n".join([g.descrever() for g in self.grupos.values()]
@@ -7608,6 +7693,8 @@ class Claudinho:
                     ev[2]["evento"].set()
             elif ev[0] == "escritorio_relatorio":
                 self.relatorio_pelo_escritorio(ev[1])
+            elif ev[0] == "tarefa_local":
+                self.evento_tarefa_local(ev[1], ev[2], ev[3])
             elif ev[0] == "autonoma":
                 self.evento_autonoma(ev[1], ev[2], ev[3])
             elif ev[0] == "aviso" and ev[1].get("evento") == "espera":

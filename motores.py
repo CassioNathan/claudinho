@@ -656,7 +656,7 @@ def tela_cheia():
             u = ctypes.windll.user32
             largura, altura = u.GetSystemMetrics(0), u.GetSystemMetrics(1)
             return (esq <= 0 and topo <= 0 and dir_ - esq >= largura and base - topo >= altura
-                    and ativa["exe"] not in ("explorer.exe",))
+                    and ativa["exe"] not in ("explorer.exe", "lockapp.exe", "logonui.exe"))   # PC bloqueado não é jogo
     except Exception:
         pass
     return False

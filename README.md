@@ -199,6 +199,14 @@ As coisas em `~/.claudinho` são deste PC e não vão pro Git.
   3 GB de margem: ~16 GB numa placa de 6 GB); um pedido por vez; o modelo sai da RAM 3
   min depois. Contexto de 16 mil tokens (`CONTEXTO`). Cada pedido vira uma linha em `~/.claudinho/codigo_local.jsonl`.
   Trocar de modelo: `"modelo_codigo"` no `config.json`.
+- **Tarefas pro modelo local** (`tarefa_local.py`): `mandar_tarefa(pedido, pasta, testes, verificar)` entrega um
+  trabalho inteiro, sem Claude Code no caminho. Com contrato (os testes + o comando que roda eles) começa direto: worktree
+  separado (branch `local-…`), os testes num commit próprio, e o modelo escreve até eles passarem (até 5 rodadas; o
+  teste ele nunca muda). Sem teste, pede o Pode no balão e sai em uma rodada. `esperar_tarefa(id)` devolve o branch, os
+  arquivos e o diff; juntar é com quem pediu.
+- **Ligar nas sessões do Claude Code** (uma vez): `claude mcp add --scope user codigo-local -- python
+  <pasta>\codigo_local_mcp.py`, ou, no Claudinho baixado, `claude mcp add --scope user codigo-local --
+  "<pasta>\claudinho-cli.exe" codigo-local`.
 - **Rotinas de sites** (extensão + `rotinas.py`): você ensina mostrando. No navegador, ícone da extensão do Claudinho →
   **Liberar este site** (o navegador pede a permissão só daquele site) → **⏺ Gravar rotina**, faz o caminho (cliques, o
   que digitar, Enter) e, pra ele ler uma lista, **📖 Marcar área pra ler**: o que está sob o mouse fica destacado com o
